@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.dev.vars
+.env
+.env.local
+.wrangler/
+.xdg/
+coverage/
+*.log
+playwright-report/
+test-results/

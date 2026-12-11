@@ -1,0 +1,4 @@
+# Generate this value with: npm run host:verifier
+HOST_PASSWORD_VERIFIER=pbkdf2_sha256$210000$replace-with-generated-salt$replace-with-generated-hash
+# Long random string used to pseudonymize export lookup tables.
+EXPORT_PSEUDONYM_KEY=replace-with-at-least-32-random-characters

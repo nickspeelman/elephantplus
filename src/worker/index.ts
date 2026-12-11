@@ -1,0 +1,824 @@
+import { Hono } from "hono";
+import {
+  RuleError,
+  applyGameCommand,
+  createGame,
+  giftInHostSlot,
+  joinPlayer,
+  type GameCommand,
+  type GameState,
+  type HostSlotId,
+} from "../engine";
+import {
+  makeSession,
+  persistSession,
+  readSession,
+  requireCsrf,
+  requireRole,
+  revokeCurrentSession,
+  setSessionCookie,
+} from "./auth";
+import { hmacDigest, randomId, randomToken, requestFingerprint, sha256, verifyPassword } from "./crypto";
+import {
+  assertSessionGame,
+  commitMainMutation,
+  conditionalSessionInsert,
+  getGameByCode,
+  getGameById,
+  getPlayer,
+  getStoredCommand,
+  hydrateState,
+  insertNewGame,
+  photoRevisions,
+  recentPublicEvents,
+} from "./db";
+import { engineContext } from "./engine-context";
+import { buildGameExport } from "./export";
+import { assertLoginAllowed, clearLoginFailures, loginKey, recordLoginFailure } from "./login";
+import { readPhoto, removePhoto, storePhoto, type PhotoKind } from "./photos";
+import { savePoolPick } from "./pool";
+import { hostSnapshot, playerSnapshot } from "./projection";
+import type { Env, GameRow, Variables } from "./types";
+import { HttpError } from "./types";
+
+const app = new Hono<{ Bindings: Env; Variables: Variables }>();
+const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function randomCode(length = 6): string {
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((byte) => CODE_ALPHABET[byte % CODE_ALPHABET.length]).join("");
+}
+
+function requiredString(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new HttpError(400, `${field} is required.`, "invalid_request");
+  }
+  return value.trim();
+}
+
+async function jsonBody(c: { req: { json<T>(): Promise<T> } }): Promise<Record<string, unknown>> {
+  try {
+    const value = await c.req.json<unknown>();
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("not an object");
+    return value as Record<string, unknown>;
+  } catch {
+    throw new HttpError(400, "Send a valid JSON request body.", "invalid_json");
+  }
+}
+
+function joinUrl(env: Env, code: string): string {
+  const url = new URL(env.PUBLIC_APP_URL);
+  url.searchParams.set("view", "player");
+  url.searchParams.set("game", code);
+  return url.toString();
+}
+
+function recoveryUrl(env: Env, code: string, token: string): string {
+  const url = new URL(joinUrl(env, code));
+  url.hash = new URLSearchParams({ recover: token }).toString();
+  return url.toString();
+}
+
+async function resolveGame(db: D1Database, identifier: string): Promise<GameRow> {
+  const row = (await getGameById(db, identifier)) ?? (await getGameByCode(db, identifier));
+  if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  return row;
+}
+
+async function buildHostEnvelope(
+  env: Env,
+  row: GameRow,
+  state: GameState,
+  at: string,
+  publicEvents: unknown[] = [],
+  eventCursor = row.ledger_sequence,
+) {
+  const history = await recentPublicEvents(env.DB, row.id);
+  const current = publicEvents.map((event) => {
+    const item = event && typeof event === "object" ? event as Record<string, unknown> : {};
+    return { ...item, timestamp: item.timestamp ?? at };
+  });
+  const snapshot = hostSnapshot(state, at, {
+    joinUrl: joinUrl(env, state.code),
+    recentEvents: [...history, ...current].slice(-20),
+    photoRevisions: await photoRevisions(env.DB, row.id),
+  });
+  const publicBoard = {
+    ...(snapshot.publicBoard as Record<string, unknown>),
+    eventCursor,
+  };
+  snapshot.publicBoard = publicBoard;
+  snapshot.eventCursor = eventCursor;
+  return {
+    snapshot,
+    publicBoard,
+    publicEvents,
+    eventCursor,
+  };
+}
+
+async function buildPlayerEnvelope(
+  env: Env,
+  row: GameRow,
+  state: GameState,
+  playerId: string,
+  at: string,
+) {
+  const feedback = await env.DB.prepare("SELECT 1 AS present FROM feedback WHERE game_id = ? AND player_id = ?")
+    .bind(row.id, playerId)
+    .first<{ present: number }>();
+  const snapshot = playerSnapshot(state, playerId, at, {
+    photoRevisions: await photoRevisions(env.DB, row.id),
+    feedbackSubmitted: Boolean(feedback),
+    joinUrl: joinUrl(env, state.code),
+  });
+  return { snapshot, publicBoard: snapshot.publicBoard };
+}
+
+function publicEventPayload(
+  gameId: string,
+  commandId: string,
+  startingSequence: number,
+  events: Array<{ visibility: string; type: string; at: string; data: unknown }>,
+) {
+  return events.flatMap((event, index) => event.visibility === "public" ? [{
+    id: `evt_${gameId}_${commandId}_${index + 1}`,
+    sequence: startingSequence + index + 1,
+    type: event.type,
+    timestamp: event.at,
+    data: event.data,
+  }] : []);
+}
+
+function mapHostCommand(state: GameState, body: Record<string, unknown>): GameCommand {
+  const commandId = requiredString(body.commandId, "commandId");
+  const expectedVersion = Number(body.expectedGameVersion ?? body.expectedVersion);
+  if (!Number.isSafeInteger(expectedVersion)) throw new HttpError(400, "expectedGameVersion is required.", "invalid_request");
+  const type = requiredString(body.type, "type");
+  const payload = body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
+    ? body.payload as Record<string, unknown>
+    : {};
+  const base = { commandId, expectedVersion };
+  switch (type) {
+    case "START_OPENING": return { type, ...base };
+    case "CALL_OPENING": return { type, ...base };
+    case "CONFIRM_OPENING":
+      return {
+        type,
+        ...base,
+        giftId: requiredString(payload.giftId, "giftId"),
+        revealedName: requiredString(payload.revealedName ?? payload.name, "revealed gift name"),
+      };
+    case "START_ROUND_2": return { type, ...base };
+    case "ROUND_2_TAKE":
+    case "ROUND_2_SWAP":
+      return { type: "ROUND_2_SWAP", ...base, targetGiftId: requiredString(payload.targetGiftId, "targetGiftId") };
+    case "ROUND_2_PASS": return { type, ...base };
+    case "DRAW_ROUND_3": return { type, ...base };
+    case "ROUND_3_TAKE": {
+      const targetGiftId = requiredString(payload.targetGiftId, "targetGiftId");
+      const holder = state.holderByGift[targetGiftId];
+      if (!holder || holder.kind === "wrapped") throw new HttpError(422, "That gift is not a legal target.", "illegal_target");
+      const target = holder.kind === "player"
+        ? { kind: "player" as const, playerId: holder.playerId }
+        : { kind: "host" as const, slotId: holder.slotId };
+      return { type, ...base, target };
+    }
+    case "RESOLVE_DEFENSE": {
+      const choiceText = requiredString(payload.choice, "choice").toLowerCase();
+      const choice = choiceText === "lock" ? "lock" : choiceText === "allow" || choiceText === "allow_swap" || choiceText === "allow swap" ? "allow" : undefined;
+      if (!choice) throw new HttpError(422, "Choose Lock or Allow swap.", "invalid_defense_choice");
+      return { type, ...base, choice };
+    }
+    case "ROUND_3_PASS_LOCK":
+    case "PASS_AND_LOCK": return { type: "PASS_AND_LOCK", ...base };
+    case "ROUND_3_PASS_PLAY":
+    case "PASS_AND_PLAY": return { type: "PASS_AND_PLAY", ...base };
+    case "PAUSE_GAME": return { type, ...base };
+    case "RESUME_GAME": return { type, ...base };
+    case "REVEAL_BOXES": return { type, ...base };
+    case "CHOOSE_HOST_PRIZE": {
+      const slotId = requiredString(payload.slotId, "slotId");
+      if (slotId !== "host-a" && slotId !== "host-b") throw new HttpError(422, "Choose host-a or host-b.", "invalid_host_slot");
+      return { type, ...base, slotId };
+    }
+    case "RECORD_FALLBACK":
+      return { type, ...base, disposition: requiredString(payload.disposition, "disposition") };
+    case "SETTLE_PRIZE": {
+      const disposition = requiredString(payload.disposition, "disposition");
+      if (!state.settlement?.poolWinnerId) return { type: "RECORD_FALLBACK", ...base, disposition };
+      const explicit = payload.slotId;
+      let slotId: HostSlotId | undefined = explicit === "host-a" || explicit === "host-b" ? explicit : undefined;
+      if (!slotId) {
+        const normalized = disposition.toLocaleLowerCase("en-US");
+        for (const candidate of ["host-a", "host-b"] as const) {
+          const giftId = giftInHostSlot(state, candidate);
+          const gift = giftId ? state.gifts[giftId] : undefined;
+          const label = gift?.kind === "ordinary" ? gift.name : gift ? `${gift.color} mystery box` : candidate;
+          if (normalized.includes(candidate) || (label && normalized.includes(label.toLocaleLowerCase("en-US")))) slotId = candidate;
+        }
+      }
+      if (!slotId) throw new HttpError(422, "Choose one of the two host gifts by name.", "host_prize_required");
+      return { type: "CHOOSE_HOST_PRIZE", ...base, slotId };
+    }
+    case "ANNOTATE_CORRECTION":
+      return {
+        type,
+        ...base,
+        originalEventId: requiredString(payload.originalEventId, "originalEventId"),
+        note: requiredString(payload.note, "note"),
+      };
+    default: throw new HttpError(422, `Unsupported command: ${type}`, "unsupported_command");
+  }
+}
+
+app.use("/api/*", async (c, next) => {
+  const origin = c.req.header("Origin");
+  if (origin && origin !== c.env.ALLOWED_ORIGIN) {
+    return c.json({ code: "origin_not_allowed", message: "This frontend origin is not allowed." }, 403);
+  }
+  if (c.req.method === "OPTIONS") {
+    c.header("Access-Control-Allow-Origin", c.env.ALLOWED_ORIGIN);
+    c.header("Access-Control-Allow-Credentials", "true");
+    c.header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+    c.header("Access-Control-Allow-Headers", "Content-Type,X-CSRF-Token,Idempotency-Key");
+    c.header("Access-Control-Expose-Headers", "X-CSRF-Token, Content-Disposition, ETag");
+    c.header("Access-Control-Max-Age", "86400");
+    c.header("Vary", "Origin");
+    return c.body(null, 204);
+  }
+  await next();
+  c.header("Access-Control-Allow-Origin", c.env.ALLOWED_ORIGIN);
+  c.header("Access-Control-Allow-Credentials", "true");
+  c.header("Access-Control-Expose-Headers", "X-CSRF-Token, Content-Disposition, ETag");
+  c.header("Vary", "Origin");
+  c.header("Cache-Control", "no-store");
+});
+
+app.onError((error, c) => {
+  if (error instanceof HttpError) {
+    if (error.status === 429 && error.details && typeof error.details === "object") {
+      const retry = (error.details as { retryAfterSeconds?: number }).retryAfterSeconds;
+      if (retry) c.header("Retry-After", String(retry));
+    }
+    return c.json({ code: error.code, message: error.message, details: error.details }, error.status as 400);
+  }
+  if (error instanceof RuleError) {
+    const status = /VERSION|CONFLICT|CLOSED|FROZEN/iu.test(error.code) ? 409 : 422;
+    return c.json({ code: error.code.toLowerCase(), message: error.message, details: error.details }, status);
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (/unique constraint.*canonical_name/iu.test(message)) {
+    return c.json({ code: "duplicate_name", message: "That display name is already in this game." }, 409);
+  }
+  console.error(error);
+  return c.json({ code: "internal_error", message: "The server could not complete that request." }, 500);
+});
+
+app.get("/api/health", (c) => c.json({ ok: true, service: "ELEPHANT+ API", rulesVersion: c.env.RULES_VERSION ?? "1.0" }));
+
+app.post("/api/host/login", async (c) => {
+  const body = await jsonBody(c);
+  const password = typeof body.password === "string" ? body.password : "";
+  if (password.length === 0) throw new HttpError(400, "password is required.", "invalid_request");
+  const at = now();
+  const key = await loginKey(c.env, c.req.header("CF-Connecting-IP") ?? "local");
+  await assertLoginAllowed(c.env, key, at);
+  if (!(await verifyPassword(password, c.env.HOST_PASSWORD_VERIFIER, c.env.COOKIE_SECURE !== "false"))) {
+    await recordLoginFailure(c.env, key, at);
+    throw new HttpError(401, "The host password is incorrect.", "invalid_password");
+  }
+  await clearLoginFailures(c.env, key);
+  const session = await makeSession("host", at);
+  await persistSession(c.env, session);
+  setSessionCookie(c, session);
+  c.header("X-CSRF-Token", session.csrf);
+  return c.json({ signedIn: true, csrfToken: session.csrf });
+});
+
+app.use("/api/host/*", requireRole("host"));
+
+app.post("/api/host/logout", requireCsrf(), async (c) => {
+  await revokeCurrentSession(c);
+  return c.json({ signedOut: true });
+});
+
+app.post("/api/host/games", requireCsrf(), async (c) => {
+  const body = await jsonBody(c);
+  const commandId = requiredString(body.commandId, "commandId");
+  const fingerprint = await requestFingerprint(body);
+  const prior = await c.env.DB.prepare(
+    `SELECT request_fingerprint, result_json FROM command_results
+      WHERE command_id = ? AND actor_role = 'host' LIMIT 1`,
+  ).bind(commandId).first<{ request_fingerprint: string; result_json: string }>();
+  if (prior) {
+    if (prior.request_fingerprint !== fingerprint) throw new HttpError(409, "That command ID was already used.", "command_reused");
+    return c.json(JSON.parse(prior.result_json) as Record<string, unknown>);
+  }
+  const at = now();
+  const auth = c.get("auth");
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const gameId = randomId("game");
+    const code = randomCode();
+    const seed = randomToken(32);
+    const result = createGame({ gameId, code, commandId }, await engineContext(seed, commandId, at));
+    const snapshot = hostSnapshot(result.state, at, {
+      joinUrl: joinUrl(c.env, code),
+      recentEvents: result.events.filter((event) => event.visibility === "public").map((event) => ({ type: event.type, timestamp: event.at, data: event.data })),
+      photoRevisions: [],
+    });
+    const publicEvents = publicEventPayload(gameId, commandId, 0, result.events);
+    const eventCursor = result.events.length;
+    const publicBoard = { ...(snapshot.publicBoard as Record<string, unknown>), eventCursor };
+    snapshot.publicBoard = publicBoard;
+    snapshot.eventCursor = eventCursor;
+    const response = { snapshot, publicBoard, publicEvents, eventCursor };
+    try {
+      await insertNewGame(c.env.DB, {
+        state: result.state,
+        events: result.events,
+        commandId,
+        fingerprint,
+        actor: { role: "host", id: null, sessionId: auth.id },
+        response,
+        rngSeed: seed,
+        config: { rulesVersion: result.state.rulesVersion, recoveryMinutes: 30 },
+        now: at,
+      });
+      c.header("X-CSRF-Token", auth.csrfToken);
+      return c.json(response, 201);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/unique/iu.test(message)) {
+        const receipt = await c.env.DB.prepare(
+          `SELECT request_fingerprint, result_json FROM command_results
+            WHERE command_id = ? AND actor_role = 'host' LIMIT 1`,
+        ).bind(commandId).first<{ request_fingerprint: string; result_json: string }>();
+        if (receipt) {
+          if (receipt.request_fingerprint !== fingerprint) throw new HttpError(409, "That command ID was already used.", "command_reused");
+          return c.json(JSON.parse(receipt.result_json) as Record<string, unknown>);
+        }
+        if (attempt < 5) continue;
+      }
+      throw error;
+    }
+  }
+  throw new HttpError(503, "A unique game code could not be allocated.", "code_allocation_failed");
+});
+
+app.get("/api/host/games/:game/snapshot", async (c) => {
+  const row = await resolveGame(c.env.DB, c.req.param("game"));
+  const state = await hydrateState(c.env.DB, row);
+  const response = await buildHostEnvelope(c.env, row, state, now());
+  c.header("X-CSRF-Token", c.get("auth").csrfToken);
+  return c.json(response);
+});
+
+app.post("/api/host/games/:game/box-setup", requireCsrf(), async (c) => {
+  const row = await resolveGame(c.env.DB, c.req.param("game"));
+  const state = await hydrateState(c.env.DB, row);
+  if (state.phase !== "lobby" && state.phase !== "opening") {
+    throw new HttpError(409, "Mystery Box setup is available only before trading begins.", "box_setup_closed");
+  }
+  c.header("Cache-Control", "no-store");
+  c.header("X-CSRF-Token", c.get("auth").csrfToken);
+  return c.json({
+    contents: {
+      red: state.boxContents.red,
+      blue: state.boxContents.blue,
+    },
+  });
+});
+
+app.post("/api/host/games/:game/commands", requireCsrf(), async (c) => {
+  const body = await jsonBody(c);
+  const commandId = requiredString(body.commandId, "commandId");
+  const fingerprint = await requestFingerprint(body);
+  let row = await resolveGame(c.env.DB, c.req.param("game"));
+  const stored = await getStoredCommand(c.env.DB, row.id, commandId);
+  if (stored) {
+    if (stored.request_fingerprint !== fingerprint) throw new HttpError(409, "That command ID was already used.", "command_reused");
+    return c.json(JSON.parse(stored.result_json) as Record<string, unknown>, stored.http_status as 200);
+  }
+  const usedElsewhere = await c.env.DB.prepare(
+    "SELECT game_id, request_fingerprint FROM command_results WHERE command_id = ? AND actor_role = 'host' LIMIT 1",
+  ).bind(commandId).first<{ game_id: string; request_fingerprint: string }>();
+  if (usedElsewhere) throw new HttpError(409, "That command ID was already used for another host action.", "command_reused");
+  const auth = c.get("auth");
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const state = await hydrateState(c.env.DB, row);
+    const command = mapHostCommand(state, body);
+    const at = now();
+    const result = applyGameCommand(state, command, await engineContext(row.rng_seed, commandId, at));
+    const publicEvents = publicEventPayload(row.id, commandId, row.ledger_sequence, result.events);
+    const eventCursor = row.ledger_sequence + result.events.length;
+    const response = await buildHostEnvelope(c.env, row, result.state, at, publicEvents, eventCursor);
+    const committed = await commitMainMutation(c.env.DB, {
+      row,
+      previousState: state,
+      state: result.state,
+      events: result.events,
+      commandId,
+      fingerprint,
+      actor: { role: "host", id: null, sessionId: auth.id },
+      response,
+      now: at,
+    });
+    if (committed) {
+      c.header("X-CSRF-Token", auth.csrfToken);
+      return c.json(response);
+    }
+    const duplicate = await getStoredCommand(c.env.DB, row.id, commandId);
+    if (duplicate?.request_fingerprint === fingerprint) {
+      return c.json(JSON.parse(duplicate.result_json) as Record<string, unknown>);
+    }
+    const current = await getGameById(c.env.DB, row.id);
+    if (current && current.version === row.version && current.ledger_sequence !== row.ledger_sequence && attempt < 3) {
+      row = current;
+      continue;
+    }
+    throw new HttpError(409, "The game changed. Refresh before recording this answer.", "version_conflict", { currentVersion: current?.version });
+  }
+  throw new HttpError(409, "The game kept changing while the answer was recorded. Refresh and try again.", "version_conflict");
+});
+
+app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), async (c) => {
+  const body = await jsonBody(c);
+  const commandId = requiredString(body.commandId, "commandId");
+  const row = await resolveGame(c.env.DB, c.req.param("game"));
+  const player = await getPlayer(c.env.DB, row.id, c.req.param("player"));
+  if (!player) throw new HttpError(404, "Player not found.", "player_not_found");
+  const token = await hmacDigest(row.rng_seed, `recovery:${player.id}:${commandId}`);
+  const digest = await sha256(token);
+  const existing = await c.env.DB.prepare(
+    "SELECT expires_at FROM recovery_tokens WHERE token_digest = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+  ).bind(digest).first<{ expires_at: string }>();
+  if (!existing) {
+    const at = now();
+    const expiresAt = new Date(Date.parse(at) + 30 * 60 * 1000).toISOString();
+    const auth = c.get("auth");
+    const statements = [
+      c.env.DB.prepare(
+        "UPDATE recovery_tokens SET revoked_at = ? WHERE game_id = ? AND player_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+      ).bind(at, row.id, player.id),
+      c.env.DB.prepare(
+        `INSERT INTO recovery_tokens
+         (token_digest, game_id, player_id, generation, created_at, expires_at, consumed_at, consumed_by_session_id, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+      ).bind(digest, row.id, player.id, player.session_generation + 1, at, expiresAt),
+      c.env.DB.prepare(
+        "UPDATE games SET ledger_sequence = ledger_sequence + 1, last_command_id = ?, updated_at = ? WHERE id = ?",
+      ).bind(commandId, at, row.id),
+      c.env.DB.prepare(
+        `INSERT INTO events
+         (id, game_id, sequence, timestamp, type, visibility, command_id, rules_version,
+          phase, entered_by, affected_player_id, data_json, principal_json,
+          affected_player_ids_json, affected_gift_ids_json, private_player_id)
+         SELECT ?, id, ledger_sequence, ?, 'RECOVERY_LINK_ISSUED', 'host', ?, rules_version,
+                phase, ?, ?, json_object('playerId', ?, 'expiresAt', ?),
+                json_object('role', 'host'), ?, '[]', NULL
+           FROM games WHERE id = ? AND last_command_id = ?`,
+      ).bind(
+        `evt_${row.id}_${commandId}_1`, at, commandId, auth.id, player.id, player.id, expiresAt,
+        JSON.stringify([player.id]), row.id, commandId,
+      ),
+    ];
+    await c.env.DB.batch(statements);
+  }
+  return c.json({ recoveryUrl: recoveryUrl(c.env, row.code, token), expiresAt: existing?.expires_at ?? new Date(Date.now() + 30 * 60 * 1000).toISOString() });
+});
+
+app.get("/api/host/games/:game/export", async (c) => {
+  const row = await resolveGame(c.env.DB, c.req.param("game"));
+  if (row.phase !== "finished") {
+    throw new HttpError(409, "The post-game export is available after settlement is finished.", "export_not_ready");
+  }
+  c.header("Content-Disposition", `attachment; filename="elephant-plus-${row.code}.json"`);
+  c.header("X-CSRF-Token", c.get("auth").csrfToken);
+  return c.json(await buildGameExport(c.env.DB, row.id));
+});
+
+app.post("/api/player/games/:code/join", async (c) => {
+  const body = await jsonBody(c);
+  const commandId = requiredString(body.commandId, "commandId");
+  const displayName = requiredString(body.displayName ?? body.name, "name");
+  const pronouns = requiredString(body.pronouns, "pronouns");
+  const joinNonce = requiredString(body.joinNonce, "joinNonce");
+  const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+  const thirtyTwoByteHex = /^[0-9a-f]{64}$/iu;
+  if (!uuidV4.test(joinNonce) && !thirtyTwoByteHex.test(joinNonce)) {
+    throw new HttpError(400, "joinNonce must be a UUIDv4 or 32 random bytes encoded as hex.", "invalid_join_nonce");
+  }
+  const fingerprint = await requestFingerprint({ commandId, displayName, pronouns, joinNonce });
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const row = await getGameByCode(c.env.DB, c.req.param("code"));
+    if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+    const stored = await getStoredCommand(c.env.DB, row.id, commandId);
+    if (stored) {
+      if (stored.request_fingerprint !== fingerprint) throw new HttpError(409, "That command ID was already used.", "command_reused");
+      const response = JSON.parse(stored.result_json) as Record<string, unknown>;
+      const snapshot = (response.snapshot ?? {}) as Record<string, unknown>;
+      const playerView = (snapshot.player ?? {}) as Record<string, unknown>;
+      const playerId = requiredString(playerView.playerId, "stored playerId");
+      const token = await hmacDigest(row.rng_seed, `join-session:${commandId}:${joinNonce}`);
+      const csrf = await hmacDigest(row.rng_seed, `join-csrf:${commandId}:${joinNonce}`);
+      const session = await makeSession("player", now(), row.id, playerId, 1, { token, csrf });
+      setSessionCookie(c, session);
+      c.header("X-CSRF-Token", csrf);
+      return c.json({ ...response, csrfToken: csrf });
+    }
+    const previous = await hydrateState(c.env.DB, row);
+    const at = now();
+    const result = joinPlayer(previous, { commandId, displayName, pronouns }, await engineContext(row.rng_seed, commandId, at));
+    const playerId = result.state.playerOrder.find((id) => !previous.players[id]);
+    if (!playerId) throw new HttpError(500, "The joined seat could not be identified.", "join_failed");
+    const token = await hmacDigest(row.rng_seed, `join-session:${commandId}:${joinNonce}`);
+    const csrf = await hmacDigest(row.rng_seed, `join-csrf:${commandId}:${joinNonce}`);
+    const session = await makeSession("player", at, row.id, playerId, 1, { token, csrf });
+    const response = await buildPlayerEnvelope(c.env, row, result.state, playerId, at);
+    const committed = await commitMainMutation(c.env.DB, {
+      row,
+      previousState: previous,
+      state: result.state,
+      events: result.events,
+      commandId,
+      fingerprint,
+      actor: { role: "player", id: playerId, sessionId: session.id },
+      response,
+      now: at,
+      extraStatements: [conditionalSessionInsert(c.env.DB, row.id, commandId, fingerprint, {
+        id: session.id,
+        tokenDigest: session.tokenDigest,
+        role: "player",
+        playerId,
+        generation: 1,
+        csrf: session.csrf,
+        csrfDigest: session.csrfDigest,
+        createdAt: session.createdAt,
+        expiresAt: session.expiresAt,
+      })],
+    });
+    if (!committed) continue;
+    setSessionCookie(c, session);
+    c.header("X-CSRF-Token", csrf);
+    return c.json({ ...response, csrfToken: csrf }, 201);
+  }
+  throw new HttpError(409, "The roster changed while you joined. Try once more.", "join_conflict");
+});
+
+app.post("/api/player/recover", async (c) => {
+  const body = await jsonBody(c);
+  const code = requiredString(body.gameCode ?? body.code, "gameCode");
+  const token = requiredString(body.token, "token");
+  const digest = await sha256(token);
+  const row = await getGameByCode(c.env.DB, code);
+  if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  const recovery = await c.env.DB.prepare(
+    `SELECT player_id, generation, expires_at FROM recovery_tokens
+      WHERE token_digest = ? AND game_id = ? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+  ).bind(digest, row.id, now()).first<{ player_id: string; generation: number; expires_at: string }>();
+  if (!recovery) throw new HttpError(410, "That recovery link is expired, used, or revoked. Ask the host for a new one.", "recovery_unavailable");
+  const at = now();
+  const session = await makeSession("player", at, row.id, recovery.player_id, recovery.generation);
+  const commandId = `recover_${session.id}`;
+  const batch = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE recovery_tokens SET consumed_at = ?, consumed_by_session_id = ?
+        WHERE token_digest = ? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+    ).bind(at, session.id, digest, at),
+    c.env.DB.prepare(
+      `UPDATE players SET session_generation = ?, updated_at = ?
+        WHERE game_id = ? AND id = ?
+          AND EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ? AND consumed_by_session_id = ?)`,
+    ).bind(recovery.generation, at, row.id, recovery.player_id, digest, session.id),
+    c.env.DB.prepare(
+      `UPDATE auth_sessions SET revoked_at = ? WHERE game_id = ? AND player_id = ? AND role = 'player'
+        AND EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ? AND consumed_by_session_id = ?)`,
+    ).bind(at, row.id, recovery.player_id, digest, session.id),
+    c.env.DB.prepare(
+      `INSERT INTO auth_sessions
+       (id, token_digest, role, game_id, player_id, session_generation, csrf_token, csrf_digest,
+        created_at, expires_at, last_seen_at, revoked_at)
+       SELECT ?, ?, 'player', ?, ?, ?, ?, ?, ?, ?, ?, NULL
+        WHERE EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ? AND consumed_by_session_id = ?)`,
+    ).bind(session.id, session.tokenDigest, row.id, recovery.player_id, recovery.generation, session.csrf, session.csrfDigest, at, session.expiresAt, at, digest, session.id),
+    c.env.DB.prepare(
+      `UPDATE games SET ledger_sequence = ledger_sequence + 1, last_command_id = ?, updated_at = ?
+        WHERE id = ? AND EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ? AND consumed_by_session_id = ?)`,
+    ).bind(commandId, at, row.id, digest, session.id),
+    c.env.DB.prepare(
+      `INSERT INTO events
+       (id, game_id, sequence, timestamp, type, visibility, command_id, rules_version,
+        phase, entered_by, affected_player_id, data_json, principal_json,
+        affected_player_ids_json, affected_gift_ids_json, private_player_id)
+       SELECT ?, id, ledger_sequence, ?, 'PLAYER_RECOVERED', 'host', ?, rules_version,
+              phase, ?, ?, json_object('playerId', ?),
+              json_object('role', 'player', 'playerId', ?), ?, '[]', ?
+         FROM games WHERE id = ? AND last_command_id = ?`,
+    ).bind(
+      `evt_${row.id}_${commandId}_1`, at, commandId, session.id, recovery.player_id, recovery.player_id,
+      recovery.player_id, JSON.stringify([recovery.player_id]), recovery.player_id, row.id, commandId,
+    ),
+  ]);
+  if (Number(batch[0]?.meta.changes ?? 0) !== 1) throw new HttpError(410, "That recovery link was already used.", "recovery_used");
+  const current = await getGameById(c.env.DB, row.id);
+  if (!current) throw new HttpError(404, "Game not found.", "game_not_found");
+  const state = await hydrateState(c.env.DB, current);
+  const response = await buildPlayerEnvelope(c.env, current, state, recovery.player_id, at);
+  setSessionCookie(c, session);
+  c.header("X-CSRF-Token", session.csrf);
+  return c.json({ ...response, csrfToken: session.csrf });
+});
+
+app.use("/api/player/games/*", requireRole("player"));
+
+app.get("/api/player/games/:code/snapshot", async (c) => {
+  const row = await getGameByCode(c.env.DB, c.req.param("code"));
+  if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  const auth = c.get("auth");
+  assertSessionGame(auth, row.id);
+  if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
+  const state = await hydrateState(c.env.DB, row);
+  const response = await buildPlayerEnvelope(c.env, row, state, auth.playerId, now());
+  c.header("X-CSRF-Token", auth.csrfToken);
+  return c.json(response);
+});
+
+app.put("/api/player/games/:code/pool/:slot", requireCsrf(), async (c) => {
+  const body = await jsonBody(c);
+  const row = await getGameByCode(c.env.DB, c.req.param("code"));
+  if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  const auth = c.get("auth");
+  assertSessionGame(auth, row.id);
+  if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
+  const player = await getPlayer(c.env.DB, row.id, auth.playerId);
+  if (!player) throw new HttpError(404, "Player not found.", "player_not_found");
+  const commandId = requiredString(body.commandId, "commandId");
+  const targetPlayerId = body.targetPlayerId === null || body.targetPlayerId === "" ? null : requiredString(body.targetPlayerId, "targetPlayerId");
+  const save = await savePoolPick(c.env.DB, {
+    row,
+    player,
+    slotIndex: Number(c.req.param("slot")),
+    targetPlayerId,
+    commandId,
+    fingerprint: await requestFingerprint(body),
+    sessionId: auth.id,
+    now: now(),
+  });
+  const current = await getGameById(c.env.DB, row.id);
+  if (!current) throw new HttpError(404, "Game not found.", "game_not_found");
+  const state = await hydrateState(c.env.DB, current);
+  const response = await buildPlayerEnvelope(c.env, current, state, auth.playerId, now());
+  c.header("X-CSRF-Token", auth.csrfToken);
+  return c.json({ ...response, poolSave: save });
+});
+
+const satisfaction = new Set(["very_happy", "somewhat_happy", "neutral", "somewhat_unhappy", "very_unhappy"]);
+const engagement = new Set(["very_engaged", "somewhat_engaged", "neutral", "somewhat_disengaged", "very_disengaged", "dont_remember"]);
+const poolInterest = new Set(["much_more", "little_more", "no_difference", "little_less", "much_less", "didnt_play"]);
+
+function sanitizedFeedbackAnswers(value: unknown): Record<string, string> {
+  const source = value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+  const result: Record<string, string> = {};
+  const choice = (key: string, allowed: Set<string>) => {
+    const answer = source[key];
+    if (answer === undefined || answer === "") return;
+    if (typeof answer !== "string" || !allowed.has(answer)) {
+      throw new HttpError(422, `Invalid answer for ${key}.`, "invalid_feedback");
+    }
+    result[key] = answer;
+  };
+  choice("satisfaction", satisfaction);
+  choice("engagement", engagement);
+  choice("poolInterest", poolInterest);
+  const comment = source.comment;
+  if (comment !== undefined && comment !== "") {
+    if (typeof comment !== "string") {
+      throw new HttpError(422, "Invalid answer for comment.", "invalid_feedback");
+    }
+    if (comment.length > 2_000) {
+      throw new HttpError(422, "Feedback text is limited to 2,000 characters.", "feedback_too_long");
+    }
+    result.comment = comment;
+  }
+  return result;
+}
+
+app.post("/api/player/games/:code/feedback", requireCsrf(), async (c) => {
+  const body = await jsonBody(c);
+  const row = await getGameByCode(c.env.DB, c.req.param("code"));
+  if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  const auth = c.get("auth");
+  assertSessionGame(auth, row.id);
+  if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
+  if (!row.reveal_public) throw new HttpError(409, "Feedback opens after the box reveal.", "feedback_not_open");
+  const commandId = requiredString(body.commandId, "commandId");
+  const answersJson = JSON.stringify(sanitizedFeedbackAnswers(body.answers));
+  const surveyVersion = body.surveyVersion === undefined
+    ? "1"
+    : requiredString(body.surveyVersion, "surveyVersion");
+  await c.env.DB.prepare(
+    `INSERT OR IGNORE INTO feedback
+       (game_id, player_id, survey_version, answers_json, command_id, submitted_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).bind(row.id, auth.playerId, surveyVersion, answersJson, commandId, now()).run();
+  const stored = await c.env.DB.prepare(
+    `SELECT player_id, survey_version, answers_json, command_id
+       FROM feedback
+      WHERE game_id = ? AND (player_id = ? OR command_id = ?)`,
+  ).bind(row.id, auth.playerId, commandId).first<{
+    player_id: string;
+    survey_version: string;
+    answers_json: string;
+    command_id: string;
+  }>();
+  if (!stored) throw new HttpError(409, "Feedback could not be saved; refresh and try again.", "feedback_conflict");
+  if (stored.player_id !== auth.playerId || stored.command_id !== commandId) {
+    throw new HttpError(409, "Feedback was already submitted.", "feedback_already_submitted");
+  }
+  if (stored.survey_version !== surveyVersion || stored.answers_json !== answersJson) {
+    throw new HttpError(409, "That feedback command was already used with different answers.", "idempotency_conflict");
+  }
+  const state = await hydrateState(c.env.DB, row);
+  const response = await buildPlayerEnvelope(c.env, row, state, auth.playerId, now());
+  c.header("X-CSRF-Token", auth.csrfToken);
+  return c.json(response);
+});
+
+async function authorizePhotoUpload(c: Parameters<typeof app.fetch>[0] extends never ? never : any, kind: PhotoKind, subjectId: string) {
+  const row = await getGameByCode(c.env.DB, c.req.param("code"));
+  if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  const auth = c.get("auth") as Variables["auth"];
+  assertSessionGame(auth, row.id);
+  if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
+  if (kind === "player" && subjectId !== auth.playerId) throw new HttpError(403, "You may update only your own photo.", "photo_forbidden");
+  if (kind === "gift") {
+    const state = await hydrateState(c.env.DB, row);
+    const gift = state.gifts[subjectId];
+    if (!gift || gift.kind !== "ordinary" || gift.openedBy !== auth.playerId || state.phase !== "opening") {
+      throw new HttpError(403, "Only the opener can add this gift photo during Round 1.", "photo_forbidden");
+    }
+  }
+  return { row, auth };
+}
+
+app.put("/api/player/games/:code/photo", requireCsrf(), async (c) => {
+  const auth = c.get("auth");
+  if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
+  const { row } = await authorizePhotoUpload(c, "player", auth.playerId);
+  if (!c.req.header("Content-Type")?.toLowerCase().startsWith("image/jpeg")) throw new HttpError(415, "Upload a JPEG photo.", "invalid_jpeg");
+  return c.json(await storePhoto(c.env.DB, row.id, "player", auth.playerId, auth.playerId, await c.req.arrayBuffer(), now()));
+});
+
+app.delete("/api/player/games/:code/photo", requireCsrf(), async (c) => {
+  const auth = c.get("auth");
+  if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
+  const { row } = await authorizePhotoUpload(c, "player", auth.playerId);
+  return c.json({ removed: true, revision: await removePhoto(c.env.DB, row.id, "player", auth.playerId, auth.playerId, now()) });
+});
+
+app.put("/api/player/games/:code/gifts/:gift/photo", requireCsrf(), async (c) => {
+  const giftId = c.req.param("gift");
+  const { row, auth } = await authorizePhotoUpload(c, "gift", giftId);
+  if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
+  if (!c.req.header("Content-Type")?.toLowerCase().startsWith("image/jpeg")) throw new HttpError(415, "Upload a JPEG photo.", "invalid_jpeg");
+  return c.json(await storePhoto(c.env.DB, row.id, "gift", giftId, auth.playerId, await c.req.arrayBuffer(), now()));
+});
+
+app.get("/api/photos/:kind/:subject", async (c) => {
+  const kindParam = c.req.param("kind");
+  const kind: PhotoKind = kindParam === "players" || kindParam === "player" ? "player" : kindParam === "gifts" || kindParam === "gift" ? "gift" : (() => { throw new HttpError(404, "Photo not found.", "photo_not_found"); })();
+  const subjectId = c.req.param("subject");
+  const gameId = requiredString(c.req.query("game"), "game");
+  const role = c.req.query("role");
+  if (role !== "host" && role !== "player") {
+    throw new HttpError(400, "role must be host or player.", "invalid_request");
+  }
+  const session = await readSession(c, role);
+  if (!session) throw new HttpError(401, "Sign in is required.", "not_authenticated");
+  if (role === "player" && session.gameId !== gameId) {
+    throw new HttpError(404, "Photo not found.", "photo_not_found");
+  }
+  if (!(await getGameById(c.env.DB, gameId))) throw new HttpError(404, "Photo not found.", "photo_not_found");
+  const photo = await readPhoto(c.env.DB, gameId, kind, subjectId);
+  const etag = `"photo-${photo.revision}"`;
+  if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
+  return new Response(photo.jpeg, {
+    headers: {
+      "Content-Type": "image/jpeg",
+      "Cache-Control": "private, max-age=31536000, immutable",
+      ETag: etag,
+    },
+  });
+});
+
+app.notFound((c) => c.json({ code: "not_found", message: "API route not found." }, 404));
+
+export default app;

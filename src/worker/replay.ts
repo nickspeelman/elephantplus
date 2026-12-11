@@ -1,0 +1,151 @@
+import { replayEvents, type EventDraft, type EventVisibility, type Phase, type Principal, type ReplayProjection } from "../engine";
+
+export interface ExportLedgerVerification {
+  projection: ReplayProjection;
+  eventCount: number;
+  firstSequence: number;
+  lastSequence: number;
+  poolMatches: true;
+}
+
+function record(value: unknown, message: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(message);
+  return value as Record<string, unknown>;
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function stringArray(value: unknown, fallback?: string): string[] {
+  if (Array.isArray(value) && value.every((item) => typeof item === "string")) return [...value];
+  return fallback ? [fallback] : [];
+}
+
+function canonical(value: unknown): string {
+  const normalized = JSON.parse(JSON.stringify(value)) as unknown;
+  const sort = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(sort);
+    if (item && typeof item === "object") {
+      return Object.fromEntries(Object.entries(item as Record<string, unknown>)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, nested]) => [key, sort(nested)]));
+    }
+    return item;
+  };
+  return JSON.stringify(sort(normalized));
+}
+
+function toEventDraft(raw: Record<string, unknown>): EventDraft {
+  const visibility = raw.visibility;
+  if (!["public", "host", "player-private", "secret"].includes(String(visibility))) {
+    throw new Error(`Invalid event visibility for ${String(raw.eventId ?? raw.type)}.`);
+  }
+  const principalValue = raw.principal;
+  const principal = principalValue && typeof principalValue === "object"
+    ? principalValue as Principal
+    : { role: "system" as const };
+  const phase = optionalString(raw.phase);
+  if (!phase) throw new Error(`Event ${String(raw.eventId ?? raw.type)} is missing its phase.`);
+  return {
+    type: String(raw.type ?? ""),
+    at: String(raw.timestamp ?? ""),
+    visibility: visibility as EventVisibility,
+    commandId: String(raw.commandId ?? ""),
+    phase: phase as Phase,
+    cycle: typeof raw.cycle === "number" ? raw.cycle : undefined,
+    scheduledPlayerId: optionalString(raw.scheduledPlayerId),
+    chainId: optionalString(raw.chainId),
+    decisionId: optionalString(raw.decisionId),
+    principal,
+    decidingPlayerId: optionalString(raw.decidingPlayerId),
+    affectedPlayerIds: stringArray(raw.affectedPlayerIds, optionalString(raw.affectedPlayerId)),
+    affectedGiftIds: stringArray(raw.affectedGiftIds, optionalString(raw.affectedGiftId)),
+    privatePlayerId: optionalString(raw.privatePlayerId),
+    causationId: optionalString(raw.causationEventId),
+    data: record(raw.data ?? {}, `Event ${String(raw.eventId ?? raw.type)} has invalid data.`),
+  };
+}
+
+function replayPool(events: Record<string, unknown>[]): Record<string, Array<Record<string, unknown>>> {
+  const slots = new Map<string, Record<string, unknown>>();
+  for (const event of events) {
+    const type = String(event.type ?? "");
+    const data = event.data && typeof event.data === "object" ? event.data as Record<string, unknown> : {};
+    if (["POOL_PICK_CHANGED", "POOL_PICK_SET", "POOL_PICK_CLEARED"].includes(type)) {
+      const bettorId = optionalString(data.bettorId) ?? optionalString(event.affectedPlayerId);
+      const slotIndex = typeof data.slotIndex === "number"
+        ? data.slotIndex
+        : typeof data.slotId === "string" ? Number(data.slotId.match(/(\d+)$/u)?.[1]) : Number.NaN;
+      if (!bettorId || !Number.isSafeInteger(slotIndex)) continue;
+      slots.set(`${bettorId}:${slotIndex}`, {
+        index: slotIndex,
+        bettorId,
+        targetPlayerId: optionalString(data.targetPlayerId),
+        placedAt: optionalString(data.placedAt),
+        prioritySequence: typeof data.prioritySequence === "number" ? data.prioritySequence : undefined,
+      });
+      continue;
+    }
+    if (["POOL_PICK_INVALIDATED", "POOL_TARGET_INVALIDATED"].includes(type)) {
+      const target = optionalString(data.targetPlayerId) ?? optionalString(event.affectedPlayerId);
+      for (const [key, slot] of slots) {
+        if (target && slot.targetPlayerId === target) {
+          slots.set(key, { ...slot, targetPlayerId: undefined, placedAt: undefined, prioritySequence: undefined });
+        }
+      }
+    }
+  }
+  const result: Record<string, Array<Record<string, unknown>>> = {};
+  for (const slot of slots.values()) (result[String(slot.bettorId)] ??= []).push(slot);
+  return result;
+}
+
+function occupiedPool(slots: Record<string, Array<Record<string, unknown>>>): string[] {
+  return Object.entries(slots).flatMap(([playerId, entries]) => entries
+    .filter((entry) => typeof entry.targetPlayerId === "string")
+    .map((entry) => `${playerId}:${entry.index}:${entry.targetPlayerId}:${entry.prioritySequence ?? ""}`))
+    .sort();
+}
+
+export function verifyExportLedger(payload: unknown): ExportLedgerVerification {
+  const parsed = typeof payload === "string" ? JSON.parse(payload) as unknown : payload;
+  const root = record(parsed, "The export must be a JSON object.");
+  if (!Array.isArray(root.events) || root.events.length === 0) throw new Error("The export has no events.");
+  const events = root.events.map((value, index) => {
+    const event = record(value, `Event ${index + 1} is invalid.`);
+    const sequence = event.sessionSequence;
+    if (!Number.isSafeInteger(sequence) || sequence !== index + 1) {
+      throw new Error(`Event sequence break at position ${index + 1}; received ${String(sequence)}.`);
+    }
+    if (!optionalString(event.eventId)) throw new Error(`Event ${index + 1} has no eventId.`);
+    const timestamp = String(event.timestamp ?? "");
+    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(timestamp) || !Number.isFinite(Date.parse(timestamp))) {
+      throw new Error(`Event ${index + 1} has an invalid UTC timestamp.`);
+    }
+    return event;
+  });
+  const game = record(root.game, "The export has no game metadata.");
+  if (game.finalLedgerSequence !== events.length) throw new Error("The final ledger sequence does not match the event count.");
+  const ids = events.map((event) => String(event.eventId));
+  if (new Set(ids).size !== ids.length) throw new Error("The export contains duplicate event IDs.");
+
+  const projection = replayEvents(events.map(toEventDraft));
+  const expected = record(root.replayProjection, "The export has no final replayProjection.");
+  if (canonical(projection) !== canonical(expected)) {
+    throw new Error("Replaying the exported event ledger did not reproduce the final projection.");
+  }
+
+  const replayedPool = replayPool(events);
+  const expectedPool = projection.poolSlots as unknown as Record<string, Array<Record<string, unknown>>>;
+  if (canonical(occupiedPool(replayedPool)) !== canonical(occupiedPool(expectedPool))) {
+    throw new Error("Replaying pool edit and invalidation events did not reproduce final pool priority.");
+  }
+  return {
+    projection,
+    eventCount: events.length,
+    firstSequence: 1,
+    lastSequence: events.length,
+    poolMatches: true,
+  };
+}

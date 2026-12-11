@@ -1,0 +1,40 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "elephant-plus-api",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2025-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "elephant-plus",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "ALLOWED_ORIGIN": "http://127.0.0.1:5173",
+    "PUBLIC_APP_URL": "http://127.0.0.1:5173",
+    "COOKIE_SECURE": "false",
+    "RULES_VERSION": "1.0.0"
+  },
+  "env": {
+    "production": {
+      "name": "elephant-plus-api",
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "elephant-plus",
+          "database_id": "00000000-0000-0000-0000-000000000000",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "vars": {
+        "ALLOWED_ORIGIN": "https://elephant.example.org",
+        "PUBLIC_APP_URL": "https://elephant.example.org",
+        "COOKIE_SECURE": "true",
+        "RULES_VERSION": "1.0.0"
+      }
+    }
+  }
+}

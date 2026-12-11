@@ -1,0 +1,151 @@
+# ELEPHANT+ 1.0
+
+ELEPHANT+ is a host-led White Elephant game for an in-person room. The host records spoken decisions on a laptop, players use phones for the roster and zonk pool, and a second browser window drives the projector without contacting the game API.
+
+The static React client is deployable to GitHub Pages. A Cloudflare Worker is the sole game authority, and D1 stores the private state, sessions, pool slots, photos, feedback, and ordered event ledger. The rules engine is presentation-independent and uses injected randomness and time in tests.
+
+## Fresh checkout to first rehearsal
+
+Requirements: Node.js 22.12 or newer.
+
+```powershell
+npm ci
+Copy-Item .dev.vars.example .dev.vars
+npm run host:verifier
+```
+
+Paste the generated `HOST_PASSWORD_VERIFIER=…` line into `.dev.vars` and set `EXPORT_PSEUDONYM_KEY` to the output of this command:
+
+```powershell
+node -p "require('node:crypto').randomBytes(32).toString('hex')"
+```
+
+Then initialize and run:
+
+```powershell
+npm run db:migrate:local
+npm run dev
+```
+
+Open `http://127.0.0.1:5173/?view=host`, sign in, create a game, and open the room board from the console. The console supplies the ordinary player join link and QR. Local rehearsal uses only local Wrangler/D1 state and needs no production credentials.
+
+To rehearse with physical phones, connect them to the same trusted Wi-Fi as the laptop. Substitute the laptop’s Wi-Fi IPv4 address for `192.168.1.42`. Start these in separate terminals, then open the **Wi-Fi address** on the host laptop too, so the QR and board use the same origin as the phones:
+
+```powershell
+npm run dev:api -- --var ALLOWED_ORIGIN:http://192.168.1.42:5173 --var PUBLIC_APP_URL:http://192.168.1.42:5173
+npm run dev:web -- --host 0.0.0.0
+```
+
+Open `http://192.168.1.42:5173/?view=host`. This mode uses HTTP and a local rehearsal password. Some phone browsers require HTTPS for camera capture, and guest Wi-Fi may block device-to-device connections.
+
+If the two dev processes are easier to manage separately:
+
+```powershell
+npm run dev:api
+npm run dev:web
+```
+
+## Checks and production build
+
+```powershell
+npm test
+npm run typecheck
+npm run build
+```
+
+With the local Worker running, `npm run test:api:live` plays and settles a throwaway game in local D1. It assumes the local password `rehearsal` unless `ELEPHANT_SMOKE_PASSWORD` is set.
+
+With both local services running, `npm run test:browser` rehearses a game in Chrome with a laptop, 390 px phone viewports, and a separate room window. It uses the same password override. To use Playwright’s bundled Chromium, run `npx playwright install chromium` and set `$env:ELEPHANT_BROWSER='bundled'` before running the test.
+
+To verify a downloaded game history offline, run `npm run replay -- path/to/elephant-plus-export.json`. The verifier reconstructs the exchange from the ledger and compares it with the exported result.
+
+The GitHub Pages artifact is written to `dist/`. The room view is intentionally absent from the Worker routes: it receives sanitized snapshots and public events from the host tab over `BroadcastChannel` and makes zero API requests.
+
+## Database migrations
+
+Local:
+
+```powershell
+npm run db:migrate:local
+```
+
+Production uses the separate `env.production` block in `wrangler.jsonc`. Create D1, put its real ID in that block, then apply the remote migration:
+
+```powershell
+npx wrangler login
+npx wrangler d1 create elephant-plus
+npm run db:migrate:remote
+```
+
+Migrations are append-only files under `migrations/`. Never point a rehearsal command at `--remote`.
+
+## Configure the host password
+
+For production, generate a random 256-bit host password and its keyed verifier:
+
+```powershell
+npm run host:verifier -- --generate
+```
+
+Save the printed password privately and paste only the verifier value when Wrangler prompts. The deployed Worker verifies this random password with native Web Crypto HMAC-SHA-256. For a local rehearsal, omit `--generate` to enter a custom password through the hidden prompt and generate a PBKDF2-SHA-256 verifier.
+
+```powershell
+npx wrangler secret put HOST_PASSWORD_VERIFIER --env production
+npx wrangler secret put EXPORT_PSEUDONYM_KEY --env production
+```
+
+Do not put either value in `wrangler.jsonc`, a Vite variable, GitHub Pages configuration, or source control.
+
+## Deploy the API
+
+1. Create the D1 database, replace `env.production.d1_databases[0].database_id` in `wrangler.jsonc`, and apply the remote migration.
+2. In the production block, set `ALLOWED_ORIGIN` to the exact HTTPS frontend origin. Set `PUBLIC_APP_URL` to the deployed frontend URL, including its path if applicable.
+3. Keep `COOKIE_SECURE=true` in the production block and install the two Worker secrets above.
+4. Deploy:
+
+```powershell
+npm run deploy:api
+```
+
+Use sibling custom domains for the Pages frontend and Worker API, such as `elephant.example.org` and `api.elephant.example.org`. Add the frontend domain in the repository’s GitHub Pages settings and add the API domain as a Cloudflare Worker Custom Domain. A `github.io` frontend paired with `workers.dev` is cross-site and browsers may block the persistent HttpOnly cookies the game relies on.
+
+## Deploy the frontend to GitHub Pages
+
+The workflow in `.github/workflows/pages.yml` is manual so this repository never publishes on its own.
+
+1. In the GitHub repository, enable Pages with **GitHub Actions** as the source.
+2. Add the repository variable `VITE_API_BASE_URL` with the Worker’s HTTPS origin, without a trailing slash.
+3. Run **Build ELEPHANT+ for GitHub Pages** from the Actions tab.
+
+For a local production build against a specific API:
+
+```powershell
+$env:VITE_API_BASE_URL='https://api.elephant.example.org'
+npm run build
+```
+
+## Host rehearsal path
+
+1. Sign in and create the lobby. Open **Show private box assignment** and pack or label the physical Red and Blue boxes to match. Hide the assignment before turning the laptop toward the room.
+2. Open the room board and move it to the extended display.
+3. Join test seats from phone-sized windows; names and pronouns are required.
+4. Start Round 1, call each opener, choose a wrapped slot, and record its gift name.
+5. Start Round 2 and record **Swap** or **Pass** through every chain.
+6. In Round 3, use **Draw next**, **Take**, **Pass and lock**, **Pass and play**, **Lock**, and **Allow swap**. Player phones manage only their own pool slots, photos, and feedback.
+7. Reveal the boxes, record the host-prize choice or fallback, finish, and download the host-only JSON export.
+
+The console always keeps scheduled player, current decision-maker, and next eligible draw separate. Reopening it reloads the stored prompt; committed rolls are never generated in the browser or rerolled on refresh.
+
+## Privacy and operational notes
+
+- Host and player cookies are separate, opaque, HttpOnly sessions; authenticated writes also require CSRF tokens.
+- Recovery tokens travel only in a URL fragment, are removed before redemption, expire after 30 minutes, and are single-use.
+- Before the public reveal, a Mystery Box recipient inspects the physical box. During setup, only the host can explicitly open the assignment. It is excluded from normal snapshots and the room channel.
+- Other players’ pool ballots, timestamps, totals, feedback, credentials, and photo bytes are excluded from public responses and exports.
+- The ledger uses a per-game sequence in addition to millisecond UTC timestamps. A pool edit has its own revision, so it does not invalidate an outstanding host action.
+
+## Cloudflare Free budget
+
+Twenty visible phones polling every 15 seconds for two hours make 9,600 timed Worker requests. Each poll uses indexed reads and makes zero D1 writes. The local 20-seat fixture’s data shape gives an estimated 48,000–58,000 rows read over those two hours. A conservative estimate with every pool slot and both kinds of thumbnail populated is about 1 million rows read, plus initial image loads and any manual refreshes. An earlier version of the 20-seat rehearsal gave a conservative estimate of 10,000–12,000 indexed writes across the game, including its ledger and command receipts. The room window adds zero API requests. Local query plans confirm index usage. Check billed rows and peak CPU on the deployed account against the [Workers pricing limits](https://developers.cloudflare.com/workers/platform/pricing/) and [D1 pricing limits](https://developers.cloudflare.com/d1/platform/pricing/).
+
+Implementation defaults and their rationale are recorded in [docs/DECISIONS.md](docs/DECISIONS.md). The three handoff files in the repository remain the rules and interface authority.

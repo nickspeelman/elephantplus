@@ -1,0 +1,47 @@
+{
+  "name": "elephant-plus",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "concurrently --kill-others-on-fail \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "wrangler dev --local --port 8787",
+    "dev:web": "vite",
+    "build": "npm run typecheck && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:api:live": "node scripts/live-api-smoke.mjs",
+    "test:browser": "playwright test",
+    "replay": "node scripts/replay-game.mjs",
+    "db:migrate:local": "wrangler d1 migrations apply elephant-plus --local",
+    "db:migrate:remote": "wrangler d1 migrations apply elephant-plus --remote --env production",
+    "host:verifier": "node scripts/generate-host-verifier.mjs",
+    "deploy:api": "wrangler deploy --env production"
+  },
+  "dependencies": {
+    "hono": "^4.10.6",
+    "qrcode": "^1.5.4",
+    "react": "^19.2.1",
+    "react-dom": "^19.2.1",
+    "unicode-case-folding": "1.1.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251202.0",
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^24.10.1",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.1",
+    "concurrently": "^9.2.1",
+    "jsdom": "^27.2.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.6",
+    "vitest": "^4.0.15",
+    "wrangler": "^4.54.0"
+  }
+}
