@@ -20,7 +20,6 @@
 
 .gift-thumbnail--small {
   block-size: 2.5rem;
-  border-radius: 0.55rem;
   inline-size: 2.5rem;
   object-fit: cover;
 }

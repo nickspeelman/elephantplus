@@ -3,12 +3,39 @@ import { HttpError } from "./types";
 
 export type PhotoKind = "player" | "gift";
 
-interface PhotoRow {
+interface StoredPhotoRow {
   revision: number;
-  jpeg: ArrayBuffer | null;
+  // D1 converts a selected BLOB to a JavaScript number[], even when it was
+  // originally bound as an ArrayBuffer. Local adapters may return a buffer or
+  // view, so normalize every supported representation at this boundary.
+  jpeg: unknown;
   width: number | null;
   height: number | null;
   updated_at: string;
+}
+
+export interface PhotoRow extends Omit<StoredPhotoRow, "jpeg"> {
+  jpeg: Uint8Array<ArrayBuffer>;
+}
+
+export function normalizePhotoBlob(value: unknown): Uint8Array<ArrayBuffer> {
+  let bytes: Uint8Array<ArrayBuffer>;
+  if (value instanceof ArrayBuffer) {
+    bytes = new Uint8Array(value);
+  } else if (ArrayBuffer.isView(value)) {
+    bytes = Uint8Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  } else if (Array.isArray(value)
+    && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    bytes = Uint8Array.from(value as number[]);
+  } else {
+    throw new HttpError(500, "The stored photo could not be decoded.", "photo_corrupt");
+  }
+  if (bytes.byteLength < 4
+    || bytes[0] !== 0xff || bytes[1] !== 0xd8
+    || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) {
+    throw new HttpError(500, "The stored photo is not a valid JPEG.", "photo_corrupt");
+  }
+  return bytes;
 }
 
 export async function storePhoto(
@@ -104,7 +131,7 @@ export async function readPhoto(
       "SELECT revision, jpeg, width, height, updated_at FROM photos WHERE game_id = ? AND kind = ? AND subject_id = ?",
     )
     .bind(gameId, kind, subjectId)
-    .first<PhotoRow>();
+    .first<StoredPhotoRow>();
   if (!row?.jpeg) throw new HttpError(404, "Photo not found.", "photo_not_found");
-  return row;
+  return { ...row, jpeg: normalizePhotoBlob(row.jpeg) };
 }

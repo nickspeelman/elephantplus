@@ -12,6 +12,7 @@ export interface PlayerView {
   tokens?: number;
   drawWeight?: number;
   drawRank?: number;
+  drawStatus?: string;
   passStatus?: string;
   decidingNow: boolean;
   scheduledNow: boolean;
@@ -32,6 +33,7 @@ export interface GiftView {
   state: string;
   lockOdds?: number;
   defensiveLockOdds?: number;
+  defensiveOfferPending?: boolean;
   takeLockOdds?: number;
   unavailableReason?: string;
   photoRevision?: number;
@@ -159,6 +161,7 @@ function normalizePlayer(value: unknown, leaders: Set<string>): PlayerView {
       typeof pick(p, "drawRank", "rank") === "number"
         ? numeric(pick(p, "drawRank", "rank"))
         : undefined,
+    drawStatus: text(pick(p, "drawStatus")) || undefined,
     passStatus: text(pick(p, "passStatus", "eligibility")) || undefined,
     decidingNow: bool(pick(p, "decidingNow", "isDecisionMaker")),
     scheduledNow: bool(pick(p, "scheduledNow", "isScheduled")),
@@ -200,6 +203,7 @@ function normalizeGift(value: unknown): GiftView {
         ? numeric(pick(g, "lockOdds", "currentOdds", "current"))
         : undefined,
     defensiveLockOdds: probabilityPercent(pick(g, "defensiveLockOdds", "defenseOdds")),
+    defensiveOfferPending: pick(g, "defensiveOfferPending") === true,
     takeLockOdds: probabilityPercent(pick(g, "takeLockOdds", "spontaneousLockOdds")),
     unavailableReason: text(pick(g, "unavailableReason", "disabledReason")) || undefined,
     photoRevision:
@@ -259,6 +263,7 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
     if (weight) {
       normalized.drawWeight = typeof pick(weight, "weight", "drawWeight") === "number" ? numeric(pick(weight, "weight", "drawWeight")) : normalized.drawWeight;
       normalized.passStatus = text(pick(weight, "passStatus", "status")) || normalized.passStatus;
+      normalized.drawStatus = text(pick(weight, "drawStatus")) || normalized.drawStatus;
       normalized.scheduledNow = normalized.passStatus === "current-scheduled-turn";
     }
     return normalized;

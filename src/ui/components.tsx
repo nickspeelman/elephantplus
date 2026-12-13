@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import QRCode from "qrcode";
 import { apiRequest } from "./api";
-import { prepareJpeg } from "./images";
+import { prepareCameraJpeg } from "./images";
+import { PhotoCrop } from "./PhotoCrop";
 import {
   type GiftView,
   type NormalizedSnapshot,
@@ -90,13 +91,17 @@ export function PhaseBadge({ phase }: { phase: string }) {
   return <span className={`phase-badge phase-badge--${phase.toLowerCase()}`}>{label}</span>;
 }
 
+function PhotoImage({ src, className, fallback }: { src?: string; className?: string; fallback?: ReactNode }) {
+  const [failedSrc, setFailedSrc] = useState<string>();
+  if (!src || failedSrc === src) return <>{fallback}</>;
+  return <img src={src} className={className} alt="" onError={() => setFailedSrc(src)} />;
+}
+
 export function Avatar({ player, large = false }: { player: Pick<PlayerView, "name" | "photoRevision" | "photoUrl" | "id">; large?: boolean }) {
   const initials = player.name.split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase();
   return (
     <span className={large ? "avatar avatar--large" : "avatar"} aria-label={`${player.name} photo`}>
-      {player.photoUrl ? (
-        <img src={player.photoUrl} alt="" />
-      ) : initials}
+      <PhotoImage src={player.photoUrl} fallback={initials} />
     </span>
   );
 }
@@ -110,6 +115,20 @@ export function Person({ player, prominent = false }: { player?: PlayerView; pro
         <strong>{player.name}</strong>
         <span>{player.pronouns}</span>
       </div>
+    </div>
+  );
+}
+
+export function SwapTokens({ count }: { count: number }) {
+  return (
+    <div className="stat swap-tokens" role="img" aria-label={`Swap tokens: ${count}`}>
+      <span aria-hidden="true">Swap tokens</span>
+      <span className="swap-tokens__balance" aria-hidden="true">
+        <b>{count}</b>
+        {Array.from({ length: count }, (_, index) => (
+          <span className="swap-tokens__icon" key={index}>↔</span>
+        ))}
+      </span>
     </div>
   );
 }
@@ -138,6 +157,31 @@ function odds(value?: number): string {
   return value === undefined ? "—" : `${value.toFixed(1)}%`;
 }
 
+function GiftSwapOdds({ gift, compact }: { gift: GiftView; compact?: boolean }) {
+  const defense = gift.defensiveLockOdds;
+  const take = gift.takeLockOdds;
+  if (defense === undefined && take === undefined && !gift.defensiveOfferPending) return null;
+  return (
+    <div className="gift-row__odds">
+      {gift.defensiveOfferPending ? (
+        <span>Defensive lock offered. The holder chooses <b>Lock</b> or <b>Allow swap</b>.</span>
+      ) : defense !== undefined && (
+        <span>
+          <span><b>{odds(defense)}</b> defensive lock offer</span>
+          {!compact && defense > 0 && <small>{odds(100 - defense)} no offer · swap goes through</small>}
+        </span>
+      )}
+      {take !== undefined && (
+        <span>
+          <span><b>{odds(take)}</b> take lock <small>if the swap goes through</small></span>
+          {!compact && !gift.isBox && <small>{odds(100 - take)} stays unlocked if the swap goes through</small>}
+        </span>
+      )}
+      {!compact && take !== undefined && gift.holderKind === "host" && <small>Taking this gift ends the turn.</small>}
+    </div>
+  );
+}
+
 export function GiftRows({
   gifts,
   selectable,
@@ -153,7 +197,11 @@ export function GiftRows({
 }) {
   return (
     <div className="data-list">
+      {!selectable && gifts.some((gift) => !gift.defensiveOfferPending && (gift.defensiveLockOdds ?? 0) > 0) && (
+        <p className="gift-odds-guide">On a defensive lock offer, the holder chooses Lock or Allow swap.</p>
+      )}
       {gifts.map((gift) => {
+        const rowClass = gift.photoUrl ? "gift-row gift-row--with-photo" : "gift-row";
         const contents = (
           <>
             <div className="gift-row__name">
@@ -164,30 +212,26 @@ export function GiftRows({
             </div>
             <div className="gift-row__state">
               <span className={`status-chip ${/lock/i.test(gift.state) ? "status-chip--locked" : ""}`}>{gift.state}</span>
-              {gift.isBox ? (
+              {gift.isBox && !/always unlocked/i.test(gift.state) ? (
                 <span className="odds-label">Always unlocked</span>
-              ) : (
+              ) : !gift.isBox && gift.holderKind !== "host" && gift.lockOdds !== undefined && (
                 <span className="odds-label"><b>{odds(gift.lockOdds)}</b> lock odds</span>
               )}
             </div>
-            {(gift.defensiveLockOdds !== undefined || gift.takeLockOdds !== undefined) && (
-              <div className="gift-row__odds">
-                <span><b>{odds(gift.defensiveLockOdds)}</b> defensive lock</span>
-                <span><b>{odds(gift.takeLockOdds)}</b> take lock <small>if the swap goes through</small></span>
-              </div>
-            )}
+            <GiftSwapOdds gift={gift} compact={selectable} />
             {gift.unavailableReason && <p className="unavailable">Unavailable: {gift.unavailableReason}</p>}
           </>
         );
         return selectable ? (
           <button
             type="button"
-            className={`gift-row gift-row--button ${selected === gift.id ? "is-selected" : ""}`}
+            className={`${rowClass} gift-row--button ${selected === gift.id ? "is-selected" : ""}`}
+            aria-pressed={selected === gift.id}
             key={gift.id || gift.name}
             onClick={() => onSelect?.(gift)}
             disabled={Boolean(gift.unavailableReason)}
-          >{contents}</button>
-        ) : <div className="gift-row" key={gift.id || gift.name}>{gift.photoUrl && <img className="gift-thumbnail" src={gift.photoUrl} alt="" />}{contents}</div>;
+          ><PhotoImage className="gift-thumbnail" src={gift.photoUrl} />{contents}</button>
+        ) : <div className={rowClass} key={gift.id || gift.name}><PhotoImage className="gift-thumbnail" src={gift.photoUrl} />{contents}</div>;
       })}
       {!gifts.length && <p className="empty-copy">No gifts match this search.</p>}
     </div>
@@ -210,15 +254,15 @@ export function PlayerRows({
       {players.map((player) => (
         <article key={player.id || player.name} className={`player-row ${player.id === ownPlayerId ? "is-you" : ""}`}>
           <Person player={player} />
-          <div className="player-row__holding">
-            {player.giftPhotoUrl && <img className="gift-thumbnail gift-thumbnail--small" src={player.giftPhotoUrl} alt="" />}
+          <div className={player.giftPhotoUrl ? "player-row__holding player-row__holding--with-photo" : "player-row__holding"}>
+            <PhotoImage className="gift-thumbnail gift-thumbnail--small" src={player.giftPhotoUrl} />
             {onGiftSelect && player.giftId
               ? <button className="row-link" type="button" onClick={() => onGiftSelect(player)}>{player.giftName ?? "No gift yet"}</button>
               : <strong>{player.giftName ?? "No gift yet"}</strong>}
             <span>{player.status}</span>
           </div>
           {phase.toLowerCase().includes("round2") && (
-            <div className="stat"><span>Swap tokens</span><b>{player.tokens ?? 0}</b></div>
+            <SwapTokens count={player.tokens ?? 0} />
           )}
           {phase.toLowerCase().includes("round3") && (
             <>
@@ -288,31 +332,99 @@ export function PhotoControl({
   label,
   onSaved,
   canRemove = true,
+  facing = "user",
 }: {
   endpoint: string;
   label: string;
   onSaved: () => void | Promise<void>;
   canRemove?: boolean;
+  facing?: "user" | "environment";
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function upload(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
+  const [photo, setPhoto] = useState<Blob>();
+  const [camera, setCamera] = useState<"closed" | "opening" | "ready">("closed");
+  const video = useRef<HTMLVideoElement>(null);
+  const cameraSession = useRef<{ stream?: MediaStream } | undefined>(undefined);
+  const hasCameraPreview = typeof navigator.mediaDevices?.getUserMedia === "function";
+
+  function stopCamera() {
+    const session = cameraSession.current;
+    cameraSession.current = undefined;
+    session?.stream?.getTracks().forEach((track) => track.stop());
+  }
+
+  useEffect(() => stopCamera, []);
+
+  function closeCamera() {
+    stopCamera();
+    if (video.current?.srcObject) video.current.srcObject = null;
+    setCamera("closed");
+  }
+
+  async function openCamera() {
+    const preview = video.current;
+    if (!preview || cameraSession.current) return;
+    const session: { stream?: MediaStream } = {};
+    cameraSession.current = session;
+    setError("");
+    setCamera("opening");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
+      if (cameraSession.current !== session) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      session.stream = stream;
+      preview.srcObject = stream;
+      await preview.play();
+    } catch (reason) {
+      if (cameraSession.current !== session) return;
+      closeCamera();
+      const denied = reason instanceof Error && (reason.name === "NotAllowedError" || reason.name === "SecurityError");
+      setError(denied
+        ? "Camera access is blocked. Allow it in your browser or take a photo in your Camera app and choose it here."
+        : "The camera could not open. Take a photo in your Camera app and choose it here.");
+    }
+  }
+
+  async function savePhoto(jpeg: Blob) {
+    setBusy(true);
+    try {
+      await apiRequest(endpoint, { method: "PUT", body: jpeg, role: "player", headers: { "Content-Type": "image/jpeg" } });
+      setPhoto(undefined);
+      await onSaved();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function choosePhoto(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
     if (!file) return;
+    closeCamera();
+    setError("");
+    setPhoto(file);
+  }
+
+  async function takePhoto() {
+    const preview = video.current;
+    if (!preview || camera !== "ready") return;
     setBusy(true);
     setError("");
     try {
-      const jpeg = await prepareJpeg(file);
-      await apiRequest(endpoint, { method: "PUT", body: jpeg, role: "player", headers: { "Content-Type": "image/jpeg" } });
-      await onSaved();
+      const frame = await prepareCameraJpeg(preview);
+      closeCamera();
+      setPhoto(frame);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Photo upload failed. Your seat is still safe.");
+      setError(reason instanceof Error ? reason.message : "The camera photo could not be prepared.");
     } finally {
       setBusy(false);
-      event.target.value = "";
     }
   }
+
   async function remove() {
+    closeCamera();
     setBusy(true);
     setError("");
     try {
@@ -324,18 +436,35 @@ export function PhotoControl({
       setBusy(false);
     }
   }
+
+  if (photo) return <PhotoCrop photo={photo} onSave={savePhoto} onCancel={() => setPhoto(undefined)} disabled={busy} />;
+
   return (
     <div className="photo-control">
-      <label className="button button--quiet">
+      <label className="button button--quiet photo-picker">
         {busy ? "Preparing photo…" : label}
-        <input type="file" accept="image/*" onChange={upload} disabled={busy} />
+        <input type="file" accept="image/*" onChange={choosePhoto} disabled={busy} />
       </label>
-      <label className="button button--quiet">
-        Use camera
-        <input type="file" accept="image/*" capture="environment" onChange={upload} disabled={busy} />
-      </label>
+      {hasCameraPreview ? (
+        <button className="button button--quiet" type="button" aria-expanded={camera !== "closed"} onClick={openCamera} disabled={busy}>Use camera</button>
+      ) : (
+        <label className="button button--quiet photo-picker">
+          Use camera
+          <input type="file" accept="image/*" capture={facing} onChange={choosePhoto} disabled={busy} />
+        </label>
+      )}
       {canRemove && <button className="text-button" type="button" onClick={remove} disabled={busy}>Remove photo</button>}
-      {error && <Notice tone="error">{error} Try again when you’re ready.</Notice>}
+      <div className="camera-preview" hidden={camera === "closed"}>
+        <video ref={video} muted playsInline autoPlay onPlaying={() => {
+          if (cameraSession.current?.stream) setCamera("ready");
+        }} />
+        {camera === "opening" && <p role="status">Opening camera… If the preview stays blank, take a photo in your Camera app and choose it here.</p>}
+        <div className="camera-preview__actions">
+          <button className="button" type="button" onClick={takePhoto} disabled={busy || camera !== "ready"}>Take photo</button>
+          <button className="button button--quiet" type="button" onClick={closeCamera} disabled={busy}>Cancel camera</button>
+        </div>
+      </div>
+      {error && <Notice tone="error">{error}</Notice>}
     </div>
   );
 }

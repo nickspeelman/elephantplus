@@ -37,7 +37,17 @@ it("calls on Lee for the committed Lamp defense, and resumes it after a reload",
   const project = () => hostSnapshot(state, now, { joinUrl: "https://rehearsal.example.org", recentEvents: [], photoRevisions: [] });
   const offered = project();
   expect(offered.host).toMatchObject({ decisionPlayerId: lee, prompt: "Lee (they/them), lock Lamp or allow the swap?" });
-  expect(offered.publicBoard).toMatchObject({ decisionPlayerId: lee, scheduledPlayerId: maya, prompt: "Lee (they/them), lock Lamp or allow the swap?" });
+  expect(offered.publicBoard).toMatchObject({
+    decisionPlayerId: lee,
+    scheduledPlayerId: maya,
+    prompt: "Lee (they/them), lock Lamp or allow the swap?",
+    gifts: expect.arrayContaining([expect.objectContaining({
+      name: "Lamp",
+      defensiveOfferPending: true,
+      defensiveLockOdds: state.round3?.turn?.pendingDefense?.defenseOdds,
+      takeLockOdds: state.round3?.turn?.pendingDefense?.takeLockProbabilityIfSwapGoesThrough,
+    })]),
+  });
   state = JSON.parse(JSON.stringify(state)) as typeof state;
   expect(project()).toEqual(offered);
   const saved = structuredClone(state);

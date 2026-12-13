@@ -1,0 +1,130 @@
+.photo-crop {
+  display: grid;
+  flex: 1 0 100%;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 33rem;
+  min-width: 0;
+  align-items: start;
+  gap: 0.9rem;
+  padding: 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: var(--surface);
+}
+
+.photo-crop__heading {
+  grid-column: 1 / -1;
+}
+
+.photo-crop__heading h3 {
+  margin: 0 0 0.2rem;
+  scroll-margin-top: 9rem;
+  font-size: 1.05rem;
+}
+
+.photo-crop__heading h3:focus {
+  outline: none;
+}
+
+.photo-crop__heading p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.photo-crop__preview {
+  position: relative;
+  width: min(100%, 12rem, 42vh);
+  justify-self: center;
+  overflow: hidden;
+  border-radius: 50%;
+  background: #fff;
+  outline: 2px solid var(--line);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.photo-crop__preview::before {
+  display: block;
+  padding-top: 100%;
+  content: "";
+}
+
+.photo-crop__preview[data-draggable="true"] {
+  cursor: grab;
+  touch-action: none;
+}
+
+.photo-crop__preview[data-draggable="true"]:active {
+  cursor: grabbing;
+}
+
+.photo-crop__preview img {
+  position: absolute;
+  max-width: none;
+  max-height: none;
+  image-orientation: from-image;
+  pointer-events: none;
+}
+
+.photo-crop__loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #211c3c;
+  font-size: 0.85rem;
+}
+
+.photo-crop__controls {
+  display: grid;
+  min-width: 0;
+  gap: 0.55rem;
+}
+
+.photo-crop__range {
+  display: grid;
+  min-width: 0;
+  gap: 0.1rem;
+}
+
+.photo-crop__range > span {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.55rem;
+  margin: 0;
+}
+
+.photo-crop__range input {
+  min-height: 1.85rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--pink-bright);
+}
+
+.photo-crop__position summary {
+  width: fit-content;
+  min-height: 1.65rem;
+  color: var(--muted);
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+
+.photo-crop__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+@media (min-width: 650px) {
+  .photo-crop {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr);
+  }
+
+  .photo-crop__controls {
+    align-self: center;
+  }
+}

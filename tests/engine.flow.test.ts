@@ -17,6 +17,7 @@ import {
   poolFavoritePlayerIds,
   replayEvents,
 } from "../src/engine";
+import { playerSnapshot } from "../src/worker/projection";
 
 interface Fixture {
   state: GameState;
@@ -415,6 +416,34 @@ describe("ELEPHANT+ engine full flow", () => {
     f.command("RECORD_FALLBACK", { disposition: "Use a raffle for both host gifts" });
     expect(f.state.phase).toBe("finished");
     expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+  });
+
+  it("opens player feedback only after the public reveal and keeps it open after finish", () => {
+    const f = fixtureInRound3(2);
+    while (f.state.phase === "round3") {
+      if (!f.state.round3!.turn) {
+        f.context.random = new SequenceRandom([0], 0.5);
+        f.command("DRAW_ROUND_3");
+      }
+      f.command("PASS_AND_LOCK");
+    }
+    const playerId = f.playerIds[0]!;
+    const project = (submitted = false) => playerSnapshot(f.state, playerId, f.clock.now(), {
+      photoRevisions: [],
+      feedbackSubmitted: submitted,
+      joinUrl: "https://play.example.test/?view=player&game=ELPHNT",
+    });
+
+    expect(f.state.phase).toBe("reveal");
+    expect(project()).toMatchObject({ feedbackOpen: false, player: { feedbackOpen: false, feedbackSubmitted: false } });
+
+    f.command("REVEAL_BOXES");
+    expect(project()).toMatchObject({ feedbackOpen: true, player: { feedbackOpen: true, feedbackSubmitted: false } });
+    expect(project(true)).toMatchObject({ feedbackOpen: true, player: { feedbackOpen: true, feedbackSubmitted: true } });
+
+    f.command("RECORD_FALLBACK", { disposition: "Use a raffle for both host gifts" });
+    expect(f.state.phase).toBe("finished");
+    expect(project()).toMatchObject({ feedbackOpen: true, player: { feedbackOpen: true } });
   });
 
   it("reconstructs history from domain events and rejects tampered weights or missing swaps", () => {

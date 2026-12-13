@@ -21,7 +21,8 @@ export function usePhotoData(snapshot: NormalizedSnapshot | undefined, role: "ho
     if (!snapshot) return;
     const controller = new AbortController();
     const photoPath = (kind: "players" | "gifts", id: string, revision: number) => {
-      const search = new URLSearchParams({ game: snapshot.id, role, rev: String(revision) });
+      // Skip cached responses from before the API served photos as binary JPEGs.
+      const search = new URLSearchParams({ game: snapshot.id, role, rev: String(revision), wire: "2" });
       return `/api/photos/${kind}/${encodeURIComponent(id)}?${search}`;
     };
     const candidates = [
@@ -54,9 +55,9 @@ export function usePhotoData(snapshot: NormalizedSnapshot | undefined, role: "ho
           });
           return;
         }
-        if (!response.ok) return;
+        if (!response.ok || response.headers.get("Content-Type") !== "image/jpeg") return;
         const value = await toDataUrl(await response.blob());
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !value.startsWith("data:image/jpeg;base64,/9j/")) return;
         loaded.current[photo.key] = photo.revision;
         setData((current) => ({ ...current, [photo.key]: value }));
       } catch (reason) {

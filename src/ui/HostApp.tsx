@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ApiError, apiRequest, clearCsrf, commandId, downloadJson } from "./api";
 import {
   Busy,
@@ -11,6 +11,7 @@ import {
   PlayerRows,
   PublicOrder,
   QrJoin,
+  SearchBox,
   Shell,
   useJoinUrl,
 } from "./components";
@@ -27,11 +28,17 @@ import {
   type NormalizedSnapshot,
 } from "./model";
 import { usePhotoData, useSnapshotWithPhotos, type PhotoData } from "./usePhotos";
+import "./host-layout.css";
 
 const LAST_GAME_KEY = "elephant-host-last-game";
 
 function snapshotFrom(value: unknown): NormalizedSnapshot {
   return normalizeSnapshot(value);
+}
+
+function matchesHostSearch(query: string, ...fields: (string | undefined)[]): boolean {
+  const term = query.trim().toLocaleLowerCase();
+  return !term || fields.some((field) => field?.toLocaleLowerCase().includes(term));
 }
 
 function Login({ onSignedIn }: { onSignedIn: () => void }) {
@@ -105,10 +112,10 @@ function GameChooser({ onGame }: { onGame: (value: unknown) => void }) {
   }
   return (
     <div className="dashboard-grid">
-      <Panel title="Start a rehearsal" subtitle="Create a fresh lobby and invite players from the room screen.">
+      <Panel title="New game" subtitle="Create a lobby and share its join link or QR code.">
         <button className="button button--primary button--large" type="button" onClick={create} disabled={busy}>Create a game</button>
       </Panel>
-      <Panel title="Resume a game" subtitle="This device remembers the last game ID. You can also paste one below.">
+      <Panel title="Resume a game" subtitle="This device remembers your last game ID.">
         <form className="inline-form" onSubmit={resume}>
           <label><span>Game ID</span><input value={resumeId} onChange={(event) => setResumeId(event.target.value)} placeholder="Game ID" /></label>
           <button className="button" disabled={busy || !resumeId.trim()}>Resume</button>
@@ -132,6 +139,7 @@ function HostLobby({
   const [recovery, setRecovery] = useState<{ playerId: string; url: string }>();
   const [boxSetup, setBoxSetup] = useState<JsonRecord>();
   const [boxSetupBusy, setBoxSetupBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   async function issue(playerId: string) {
     setError("");
@@ -157,13 +165,19 @@ function HostLobby({
       setBoxSetupBusy(false);
     }
   }
+
+  async function startOpening() {
+    setStarting(true);
+    try { await onCommand("START_OPENING"); } catch { /* The console displays the server error. */ } finally { setStarting(false); }
+  }
+
   return (
     <div className="lobby-layout">
-      <Panel className="lobby-qr"><QrJoin url={joinUrl} code={snapshot.code} /></Panel>
+      <Panel className="host-lobby-join"><QrJoin url={joinUrl} code={snapshot.code} /></Panel>
       <Panel
-        title="Who’s here"
-        subtitle={`${snapshot.players.length} joined · names and pronouns are required`}
-        actions={<button className="button button--primary" type="button" onClick={() => onCommand("START_OPENING")} disabled={snapshot.players.length < 2}>Freeze roster & start Round 1</button>}
+        className="host-lobby-roster"
+        title={`Players (${snapshot.players.length})`}
+        actions={<button className="button button--primary" type="button" onClick={startOpening} disabled={starting || snapshot.players.length < 2}>Freeze roster & start Round 1</button>}
       >
         <div className="roster-list">
           {snapshot.players.map((player) => (
@@ -183,10 +197,14 @@ function HostLobby({
         )}
         {error && <Notice tone="error">{error}</Notice>}
       </Panel>
-      <Panel title="Prepare the physical Mystery Boxes" subtitle="Match the physical boxes to this game before starting Round 1. Check this with your host screen out of view of the room.">
-        <button type="button" className="button" onClick={() => void prepareBoxes()} disabled={boxSetupBusy}>
+      <Panel
+        className="host-lobby-boxes"
+        title="Mystery Box setup"
+        subtitle="Match the physical boxes before starting Round 1. Keep this screen out of the room’s view."
+        actions={<button type="button" className="button" onClick={() => void prepareBoxes()} disabled={boxSetupBusy}>
           {boxSetup ? "Hide box assignment" : "Show private box assignment"}
-        </button>
+        </button>}
+      >
         {boxSetup && (
           <Notice tone="warning">
             <strong>Private box assignment</strong>
@@ -199,19 +217,37 @@ function HostLobby({
   );
 }
 
-function HostActionPanel({ snapshot, send }: { snapshot: NormalizedSnapshot; send: (type: string, payload?: JsonRecord) => Promise<void> }) {
+function HostActionPanel({ snapshot, send, exportGame }: {
+  snapshot: NormalizedSnapshot;
+  send: (type: string, payload?: JsonRecord) => Promise<void>;
+  exportGame: () => Promise<void>;
+}) {
   const [selected, setSelected] = useState<GiftView>();
+  const [targetQuery, setTargetQuery] = useState("");
   const [openingGiftId, setOpeningGiftId] = useState("");
   const [busy, setBusy] = useState(false);
   const phase = snapshot.phase.toLowerCase();
-  const decision = snapshot.players.find((player) => player.id === snapshot.decisionPlayerId);
-  const scheduled = snapshot.players.find((player) => player.id === snapshot.scheduledPlayerId);
   const pending = snapshot.pendingDefense;
-  const legalTargets = snapshot.legalTargets;
+  const decisionId = (pending && text(pick(pending, "defenderId", "playerId", "holderId"))) || snapshot.decisionPlayerId;
+  const decision = snapshot.players.find((player) => player.id === decisionId);
+  const scheduled = snapshot.players.find((player) => player.id === snapshot.scheduledPlayerId);
   const allows = (type: string) => !snapshot.legalActions.length || snapshot.legalActions.includes(type);
   const resumeOnly = snapshot.legalActions.length === 1 && snapshot.legalActions[0] === "RESUME_GAME";
+  const callOn = resumeOnly ? undefined : decision;
+  const spokenName = callOn && `${callOn.name} (${callOn.pronouns}), `;
+  const prompt = spokenName && snapshot.prompt.startsWith(spokenName)
+    ? `${snapshot.prompt.charAt(spokenName.length).toUpperCase()}${snapshot.prompt.slice(spokenName.length + 1)}`
+    : snapshot.prompt;
+  const giftsById = new Map(snapshot.gifts.map((gift) => [gift.id, gift]));
+  const legalTargets = snapshot.legalTargets.map((target) => ({ ...target, photoUrl: giftsById.get(target.id)?.photoUrl ?? target.photoUrl }));
+  const visibleTargets = legalTargets.filter((gift) => matchesHostSearch(targetQuery, gift.name, gift.holderName));
+  const isSwap = phase === "round2" && allows("ROUND_2_SWAP");
+  const isTake = phase === "round3" && allows("ROUND_3_TAKE");
 
-  useEffect(() => setSelected(undefined), [snapshot.version, snapshot.decisionPlayerId]);
+  useEffect(() => {
+    setSelected(undefined);
+    setTargetQuery("");
+  }, [snapshot.version, snapshot.decisionPlayerId]);
   useEffect(() => setOpeningGiftId(""), [snapshot.version]);
 
   async function act(type: string, payload?: JsonRecord) {
@@ -223,36 +259,34 @@ function HostActionPanel({ snapshot, send }: { snapshot: NormalizedSnapshot; sen
     gift.holderKind === "wrapped" || /wrapped|unopened/i.test(gift.state),
   );
   return (
-    <>
-      <section className="call-card" aria-live="polite">
-        <div>
-          <p className="eyebrow">Call on</p>
-          <Person player={pending ? snapshot.players.find((p) => p.id === text(pick(pending, "defenderId", "playerId", "holderId"))) : decision ?? scheduled} prominent />
-        </div>
-        <div className="call-card__prompt">
-          <p>{snapshot.prompt}</p>
-          <div className="call-card__context">
-            <span>Scheduled: <b>{scheduled?.name ?? "—"}</b></span>
-            {phase === "round3"
-              ? <span>Next draw: <b>{snapshot.players.filter((player) => player.passStatus === "awaiting-draw").length} eligible</b></span>
-              : (phase === "opening" || phase === "round2") && <span>Next scheduled: <b>{playerName(snapshot, snapshot.nextScheduledPlayerId)}</b></span>}
-            {decision && <span>Deciding now: <b>{decision.name}</b></span>}
-          </div>
-        </div>
-        <PhaseBadge phase={snapshot.phase} />
-      </section>
+    <Panel className="host-action-panel">
+      <header className="host-prompt" aria-live="polite" aria-atomic="true">
+        <p className="eyebrow">{pending ? "Defensive lock" : callOn ? "Call on" : "Up next"}</p>
+        {callOn && <Person player={callOn} prominent />}
+        <h2>{prompt}</h2>
+        {(phase === "opening" || phase === "round2" || phase === "round3") && (
+          <dl className="host-turn-context">
+            {scheduled && <div><dt>Scheduled turn</dt><dd>{scheduled.name}</dd></div>}
+            {phase === "round3" ? (
+              <div><dt>Next draw</dt><dd>{snapshot.players.filter((player) => player.passStatus === "awaiting-draw").length} eligible</dd></div>
+            ) : snapshot.nextScheduledPlayerId && (
+              <div><dt>Next scheduled</dt><dd>{playerName(snapshot, snapshot.nextScheduledPlayerId)}</dd></div>
+            )}
+          </dl>
+        )}
+      </header>
 
-      <Panel title="Record the answer" subtitle="These controls commit the spoken decision to the game.">
+      <div className="host-answer">
         {resumeOnly ? (
           <button className="button button--primary button--large" type="button" onClick={() => act("RESUME_GAME")} disabled={busy}>Resume active clock</button>
         ) : pending ? (
           <div className="decision-buttons">
-              <button className="button button--primary button--large" onClick={() => act("RESOLVE_DEFENSE", { choice: "lock" })} disabled={busy}>Lock</button>
-            <button className="button button--large" onClick={() => act("RESOLVE_DEFENSE", { choice: "allow" })} disabled={busy}>Allow swap</button>
+            <button className="button button--primary button--large" type="button" onClick={() => act("RESOLVE_DEFENSE", { choice: "lock" })} disabled={busy}>Lock</button>
+            <button className="button button--large" type="button" onClick={() => act("RESOLVE_DEFENSE", { choice: "allow" })} disabled={busy}>Allow swap</button>
           </div>
         ) : phase.includes("opening") ? (
           <div className="opening-controls">
-            {allows("CALL_OPENING") && <button className="button" type="button" onClick={() => act("CALL_OPENING")} disabled={busy}>Call next opener</button>}
+            {allows("CALL_OPENING") && <button className="button button--primary button--large" type="button" onClick={() => act("CALL_OPENING")} disabled={busy}>Call next opener</button>}
             {allows("CONFIRM_OPENING") && (
               <>
                 <label>
@@ -272,25 +306,29 @@ function HostActionPanel({ snapshot, send }: { snapshot: NormalizedSnapshot; sen
             )}
             {allows("START_ROUND_2") && <button className="button button--primary" type="button" onClick={() => act("START_ROUND_2")} disabled={busy}>Start Round 2</button>}
           </div>
-        ) : phase.includes("round2") || phase.includes("token") ? (
-          <div className="decision-workspace">
-            <GiftRows gifts={legalTargets} selectable selected={selected?.id} onSelect={setSelected} />
-            <div className="decision-buttons decision-buttons--sticky">
-              {allows("ROUND_2_SWAP") && <button className="button button--primary button--large" onClick={() => act("ROUND_2_SWAP", { targetGiftId: selected?.id })} disabled={busy || !selected}>Swap</button>}
-              {allows("ROUND_2_PASS") && <button className="button button--large" onClick={() => act("ROUND_2_PASS")} disabled={busy}>Pass</button>}
+        ) : phase === "round3" && allows("DRAW_ROUND_3") ? (
+          <button className="button button--primary button--large" type="button" onClick={() => act("DRAW_ROUND_3")} disabled={busy}>Draw next scheduled player</button>
+        ) : phase === "round2" || phase === "round3" ? (
+          <div className="host-decision-workspace">
+            <div className="decision-buttons">
+              {isSwap && <button className="button button--primary button--large" type="button" onClick={() => act("ROUND_2_SWAP", { targetGiftId: selected?.id })} disabled={busy || !selected}>Swap</button>}
+              {isTake && <button className="button button--primary button--large" type="button" onClick={() => act("ROUND_3_TAKE", { targetGiftId: selected?.id })} disabled={busy || !selected}>Take</button>}
+              {phase === "round2" && allows("ROUND_2_PASS") && <button className={`button button--large${isSwap ? "" : " button--primary"}`} type="button" onClick={() => act("ROUND_2_PASS")} disabled={busy}>Pass</button>}
+              {phase === "round3" && allows("PASS_AND_LOCK") && <button className="button button--large" type="button" onClick={() => act("PASS_AND_LOCK")} disabled={busy}>Pass and lock</button>}
+              {phase === "round3" && allows("PASS_AND_PLAY") && <button className={`button button--large${isTake || allows("PASS_AND_LOCK") ? "" : " button--primary"}`} type="button" onClick={() => act("PASS_AND_PLAY")} disabled={busy}>Pass and play</button>}
             </div>
-          </div>
-        ) : phase.includes("round3") || phase.includes("locking") ? (
-          snapshot.scheduledPlayerId || snapshot.decisionPlayerId ? (
-            <div className="decision-workspace">
-              <GiftRows gifts={legalTargets} selectable selected={selected?.id} onSelect={setSelected} />
-              <div className="decision-buttons decision-buttons--sticky">
-                {allows("ROUND_3_TAKE") && <button className="button button--primary button--large" onClick={() => act("ROUND_3_TAKE", { targetGiftId: selected?.id })} disabled={busy || !selected}>Take</button>}
-                {allows("PASS_AND_LOCK") && <button className="button button--large" onClick={() => act("PASS_AND_LOCK")} disabled={busy}>Pass and lock</button>}
-                {allows("PASS_AND_PLAY") && <button className="button button--large" onClick={() => act("PASS_AND_PLAY")} disabled={busy}>Pass and play</button>}
+            {(isSwap || isTake) && (
+              <div className="host-targets">
+                <div className="host-targets__header">
+                  <h3>{selected ? `Selected: ${selected.name}` : `Choose a gift to ${isSwap ? "swap for" : "take"}`}</h3>
+                  {legalTargets.length > 5 && <SearchBox value={targetQuery} onChange={setTargetQuery} placeholder="Find an eligible gift" />}
+                </div>
+                {visibleTargets.length ? (
+                  <div className="host-scroll host-scroll--targets"><GiftRows gifts={visibleTargets} selectable selected={selected?.id} onSelect={setSelected} /></div>
+                ) : <p className="empty-copy">No eligible gifts match your search.</p>}
               </div>
-            </div>
-          ) : <button className="button button--primary button--large" type="button" onClick={() => act("DRAW_ROUND_3")} disabled={busy}>Draw next scheduled player</button>
+            )}
+          </div>
         ) : phase.includes("reveal") || phase.includes("settlement") ? (
           <div className="decision-buttons">
             {!snapshot.revealed && <button className="button button--primary button--large" type="button" onClick={() => act("REVEAL_BOXES")} disabled={busy}>Reveal Red and Blue</button>}
@@ -304,14 +342,24 @@ function HostActionPanel({ snapshot, send }: { snapshot: NormalizedSnapshot; sen
             )}
           </div>
         ) : phase.includes("finished") ? (
-          <Notice tone="success">The exchange is complete. Export the history before closing the laptop.</Notice>
+          <button className="button button--primary button--large" type="button" onClick={exportGame}>Export game history</button>
         ) : (
           <button className="button button--primary" type="button" onClick={() => act("START_OPENING")} disabled={busy}>Start Round 1</button>
         )}
-      </Panel>
-    </>
+      </div>
+    </Panel>
   );
 }
+
+const HOST_TABS = [
+  { id: "players", label: "Players" },
+  { id: "gifts", label: "Gifts" },
+  { id: "order", label: "Turn order" },
+  { id: "history", label: "History" },
+  { id: "tools", label: "Tools" },
+] as const;
+
+type HostTab = typeof HOST_TABS[number]["id"];
 
 function HostGame({
   snapshot,
@@ -324,52 +372,131 @@ function HostGame({
   exportGame: () => Promise<void>;
   onRecovery: (playerId: string) => Promise<string>;
 }) {
+  const tabId = useId();
+  const [tab, setTab] = useState<HostTab>("players");
+  const tabButtons = useRef<Partial<Record<HostTab, HTMLButtonElement>>>({});
+  const [playerQuery, setPlayerQuery] = useState("");
+  const [giftQuery, setGiftQuery] = useState("");
   const [recoveryLink, setRecoveryLink] = useState("");
   const [recoveryPlayerId, setRecoveryPlayerId] = useState("");
+  const [recoveryError, setRecoveryError] = useState("");
+  const [recovering, setRecovering] = useState(false);
+  const hasPublicOrder = ["opening", "round2"].includes(snapshot.phase.toLowerCase());
+  const activeTab = tab === "order" && !hasPublicOrder ? "players" : tab;
+  const tabs = HOST_TABS.filter(({ id }) => id !== "order" || hasPublicOrder);
+  const playerResults = snapshot.players.filter((player) => matchesHostSearch(playerQuery, player.name, player.pronouns, player.giftName));
+  const giftResults = snapshot.gifts.filter((gift) => matchesHostSearch(giftQuery, gift.name, gift.holderName));
+
+  function moveTab(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const count = tabs.length;
+    let nextIndex: number;
+    switch (event.key) {
+      case "ArrowLeft": nextIndex = (index + count - 1) % count; break;
+      case "ArrowRight": nextIndex = (index + 1) % count; break;
+      case "Home": nextIndex = 0; break;
+      case "End": nextIndex = count - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    const nextTab = tabs[nextIndex]!.id;
+    tabButtons.current[nextTab]?.focus();
+    setTab(nextTab);
+  }
+
   async function issueRecovery() {
     if (!recoveryPlayerId) return;
-    const link = await onRecovery(recoveryPlayerId);
-    setRecoveryLink(link);
-    await navigator.clipboard?.writeText(link).catch(() => undefined);
+    setRecoveryError("");
+    setRecovering(true);
+    try {
+      const link = await onRecovery(recoveryPlayerId);
+      setRecoveryLink(link);
+      await navigator.clipboard?.writeText(link).catch(() => undefined);
+    } catch (reason) {
+      setRecoveryError(reason instanceof Error ? reason.message : "Could not issue a recovery link.");
+    } finally {
+      setRecovering(false);
+    }
   }
   return (
-    <div className="host-game-grid">
-      <div className="host-game-grid__main">
-        <HostActionPanel snapshot={snapshot} send={send} />
-        <Panel title="Gift and holder board" subtitle="Odds shown here come from the authoritative pending action.">
-          <GiftRows gifts={snapshot.gifts} />
-        </Panel>
-      </div>
-      <aside className="host-game-grid__side">
-        {(snapshot.phase.toLowerCase().includes("opening") || snapshot.phase.toLowerCase().includes("round2")) && (
-          <Panel title="Public order"><PublicOrder snapshot={snapshot} /></Panel>
-        )}
-        <Panel title="Players"><PlayerRows players={snapshot.players} phase={snapshot.phase} /></Panel>
-        <Panel title="Recent committed actions">
-          <ol className="event-list">
-            {snapshot.recentEvents.slice(-8).reverse().map((event, index) => (
-              <li key={text(pick(event, "id", "eventId"), String(index))}>
-                <strong>{text(pick(event, "label", "type"), "Game updated").replace(/_/g, " ")}</strong>
-                <span>{text(pick(event, "summary", "message"))}</span>
-              </li>
+    <div className="host-workspace">
+      <HostActionPanel snapshot={snapshot} send={send} exportGame={exportGame} />
+      <aside className="host-sidebar" aria-label="Game information">
+        <Panel className="host-reference">
+          <div className="host-tabs" role="tablist" aria-label="Game information">
+            {tabs.map(({ id, label }, index) => (
+              <button
+                key={id}
+                ref={(button) => { if (button) tabButtons.current[id] = button; }}
+                className="host-tab"
+                type="button"
+                role="tab"
+                id={`${tabId}-${id}`}
+                aria-selected={activeTab === id}
+                aria-controls={`${tabId}-${id}-panel`}
+                tabIndex={activeTab === id ? 0 : -1}
+                onClick={() => setTab(id)}
+                onKeyDown={(event) => moveTab(event, index)}
+              >{label}</button>
             ))}
-            {!snapshot.recentEvents.length && <li className="muted">Committed actions will appear here.</li>}
-          </ol>
-        </Panel>
-        <Panel title="Game tools">
-          <div className="tool-buttons">
-            {snapshot.legalActions.includes("PAUSE_GAME") && <button className="button button--quiet" type="button" onClick={() => send("PAUSE_GAME")}>Pause active clock</button>}
-            {snapshot.legalActions.includes("RESUME_GAME") && <button className="button button--quiet" type="button" onClick={() => send("RESUME_GAME")}>Resume active clock</button>}
-            <button className="button button--quiet" type="button" onClick={exportGame}>Export game history</button>
-            <label>
-              <span>Recover a player’s existing seat</span>
-              <select value={recoveryPlayerId} onChange={(event) => setRecoveryPlayerId(event.target.value)}>
-                <option value="">Choose a player</option>
-                {snapshot.players.map((player) => <option value={player.id} key={player.id}>{player.name}</option>)}
-              </select>
-            </label>
-            <button className="button button--quiet" type="button" onClick={issueRecovery} disabled={!recoveryPlayerId}>Issue private recovery link</button>
-            {recoveryLink && <span className="selectable-link">{recoveryLink}</span>}
+          </div>
+          <div className="host-tab-panel" role="tabpanel" id={`${tabId}-players-panel`} aria-labelledby={`${tabId}-players`} hidden={activeTab !== "players"}>
+            <SearchBox value={playerQuery} onChange={setPlayerQuery} placeholder="Find a player" />
+            <div className="host-scroll host-scroll--reference">
+              {playerResults.length ? (
+                <PlayerRows players={playerResults} phase={snapshot.phase} onGiftSelect={(player) => {
+                  setGiftQuery(player.giftName ?? "");
+                  setTab("gifts");
+                  tabButtons.current.gifts?.focus();
+                }} />
+              ) : <p className="empty-copy">No players match your search.</p>}
+            </div>
+          </div>
+          <div className="host-tab-panel" role="tabpanel" id={`${tabId}-gifts-panel`} aria-labelledby={`${tabId}-gifts`} hidden={activeTab !== "gifts"}>
+            <SearchBox value={giftQuery} onChange={setGiftQuery} placeholder="Find a gift or holder" />
+            <div className="host-scroll host-scroll--reference">
+              {giftResults.length ? (
+                <GiftRows gifts={giftResults} onHolderSelect={(gift) => {
+                  setPlayerQuery(gift.holderName);
+                  setTab("players");
+                  tabButtons.current.players?.focus();
+                }} />
+              ) : <p className="empty-copy">No gifts match your search.</p>}
+            </div>
+          </div>
+          {hasPublicOrder && (
+            <div className="host-tab-panel host-scroll host-scroll--reference" role="tabpanel" id={`${tabId}-order-panel`} aria-labelledby={`${tabId}-order`} tabIndex={0} hidden={activeTab !== "order"}>
+              <PublicOrder snapshot={snapshot} />
+            </div>
+          )}
+          <div className="host-tab-panel host-scroll host-scroll--reference" role="tabpanel" id={`${tabId}-history-panel`} aria-labelledby={`${tabId}-history`} tabIndex={0} hidden={activeTab !== "history"}>
+            <ol className="event-list">
+              {snapshot.recentEvents.slice(-8).reverse().map((event, index) => (
+                <li key={text(pick(event, "id", "eventId"), String(index))}>
+                  <strong>{text(pick(event, "label", "type"), "Game updated").replace(/_/g, " ").toLowerCase()}</strong>
+                  <span>{text(pick(event, "summary", "message"))}</span>
+                </li>
+              ))}
+              {!snapshot.recentEvents.length && <li className="muted">Committed actions will appear here.</li>}
+            </ol>
+          </div>
+          <div className="host-tab-panel" role="tabpanel" id={`${tabId}-tools-panel`} aria-labelledby={`${tabId}-tools`} hidden={activeTab !== "tools"}>
+            <div className="tool-buttons">
+              {snapshot.legalActions.includes("PAUSE_GAME") && <button className="button button--quiet" type="button" onClick={() => void send("PAUSE_GAME").catch(() => undefined)}>Pause active clock</button>}
+              <label>
+                <span>Recover a player’s existing seat</span>
+                <select value={recoveryPlayerId} onChange={(event) => {
+                  setRecoveryPlayerId(event.target.value);
+                  setRecoveryLink("");
+                  setRecoveryError("");
+                }} disabled={recovering}>
+                  <option value="">Choose a player</option>
+                  {snapshot.players.map((player) => <option value={player.id} key={player.id}>{player.name}</option>)}
+                </select>
+              </label>
+              <button className="button button--quiet" type="button" onClick={issueRecovery} disabled={!recoveryPlayerId || recovering}>Issue private recovery link</button>
+              {recoveryLink && <Notice tone="warning"><strong>Private, single-use link</strong><span className="selectable-link">{recoveryLink}</span><button className="text-button" type="button" onClick={() => navigator.clipboard?.writeText(recoveryLink)}>Copy link</button></Notice>}
+              {recoveryError && <Notice tone="error">{recoveryError}</Notice>}
+            </div>
           </div>
         </Panel>
       </aside>
@@ -507,8 +634,13 @@ export default function HostApp() {
 
   async function exportGame() {
     if (!snapshot?.id) return;
-    const response = await apiRequest(`/api/host/games/${encodeURIComponent(snapshot.id)}/export`, { role: "host" });
-    downloadJson(`elephant-plus-${snapshot.code || snapshot.id}.json`, response);
+    setError("");
+    try {
+      const response = await apiRequest(`/api/host/games/${encodeURIComponent(snapshot.id)}/export`, { role: "host" });
+      downloadJson(`elephant-plus-${snapshot.code || snapshot.id}.json`, response);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not export the game history.");
+    }
   }
 
   async function signOut() {
@@ -533,21 +665,23 @@ export default function HostApp() {
   })() : "";
 
   return (
-    <Shell
-      wide
-      eyebrow="Host console"
-      actions={(
-        <>
-          {snapshot && <PhaseBadge phase={snapshot.phase} />}
-          {snapshot && <button className="button button--quiet" type="button" onClick={() => window.open(boardUrl, "elephant-room-board")}>Open room board</button>}
-          <button className="text-button" type="button" onClick={signOut}>Sign out</button>
-        </>
-      )}
-    >
-      {error && <Notice tone="error">{error}</Notice>}
-      {!displaySnapshot ? <GameChooser onGame={accept} /> : displaySnapshot.phase.toLowerCase() === "lobby" ? (
-        <HostLobby snapshot={displaySnapshot} onCommand={send} onRecovery={recovery} />
-      ) : <HostGame snapshot={displaySnapshot} send={send} exportGame={exportGame} onRecovery={recovery} />}
-    </Shell>
+    <div className="host-view">
+      <Shell
+        wide
+        eyebrow="Host console"
+        actions={(
+          <>
+            {snapshot && <PhaseBadge phase={snapshot.phase} />}
+            {snapshot && <button className="button button--quiet" type="button" onClick={() => window.open(boardUrl, "elephant-room-board")}>Open room board</button>}
+            <button className="text-button" type="button" onClick={signOut}>Sign out</button>
+          </>
+        )}
+      >
+        {error && <Notice tone="error">{error}</Notice>}
+        {!displaySnapshot ? <GameChooser onGame={accept} /> : displaySnapshot.phase.toLowerCase() === "lobby" ? (
+          <HostLobby snapshot={displaySnapshot} onCommand={send} onRecovery={recovery} />
+        ) : <HostGame snapshot={displaySnapshot} send={send} exportGame={exportGame} onRecovery={recovery} />}
+      </Shell>
+    </div>
   );
 }

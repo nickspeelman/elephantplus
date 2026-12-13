@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ApiError, apiRequest, commandId } from "./api";
 import {
   Busy,
@@ -14,6 +14,7 @@ import {
   RefreshStatus,
   SearchBox,
   Shell,
+  SwapTokens,
   relativeTimestamp,
   useJoinUrl,
 } from "./components";
@@ -29,8 +30,66 @@ import {
   type NormalizedSnapshot,
 } from "./model";
 import { usePhotoData, useSnapshotWithPhotos } from "./usePhotos";
+import "./player-layout.css";
 
 const capturedRecoveryToken = typeof window === "undefined" ? undefined : takeRecoveryToken();
+
+export function playerFeedbackOpen(snapshot: NormalizedSnapshot): boolean {
+  const privatePlayer = asRecord(pick(snapshot.raw, "player", "self", "private"));
+  return pick(snapshot.raw, "feedbackOpen") === true || pick(privatePlayer, "feedbackOpen") === true || snapshot.revealed;
+}
+
+export function playerTurnSummary(snapshot: NormalizedSnapshot, playerId?: string): { headline: string; detail?: string } {
+  const player = snapshot.players.find((candidate) => candidate.id === playerId);
+  if (!player) return { headline: "Waiting for your seat" };
+  const phase = snapshot.phase.toLowerCase();
+  if (phase.includes("opening") || phase.includes("round1") || phase.includes("round2")) {
+    const ownIndex = snapshot.order.indexOf(player.id);
+    if (ownIndex < 0) return { headline: "Order not posted yet" };
+    const currentIndex = Math.max(0, snapshot.orderIndex);
+    if (snapshot.scheduledPlayerId === player.id || ownIndex === currentIndex) {
+      return { headline: "Your scheduled turn is active", detail: "Chain decisions do not use another scheduled slot." };
+    }
+    if (ownIndex < currentIndex) return { headline: "Scheduled turn complete", detail: `You were slot ${ownIndex + 1}.` };
+    const ahead = ownIndex - currentIndex;
+    return {
+      headline: `${ahead} scheduled ${ahead === 1 ? "call" : "calls"} away`,
+      detail: `You are slot ${ownIndex + 1}. Chain decisions do not use your scheduled slot.`,
+    };
+  }
+  if (phase.includes("round3")) {
+    const drawStatus = (player.drawStatus ?? player.passStatus ?? "").toLowerCase();
+    if (player.scheduledNow || drawStatus === "current-scheduled-turn") {
+      return { headline: "Your scheduled turn is active", detail: "Your name was drawn for this slot." };
+    }
+    if (player.status.toLowerCase() === "locked" || drawStatus === "locked" || drawStatus === "out-of-draw") {
+      return { headline: "Out of the draw", detail: "Your gift is locked." };
+    }
+    if (drawStatus === "awaiting-draw" || drawStatus.includes("awaiting")) {
+      const eligible = snapshot.players.filter((candidate) => {
+        const status = (candidate.drawStatus ?? candidate.passStatus ?? "").toLowerCase();
+        return (status === "awaiting-draw" || status.includes("awaiting")) && typeof candidate.drawWeight === "number";
+      });
+      const totalWeight = eligible.reduce((sum, candidate) => sum + Math.max(0, candidate.drawWeight ?? 0), 0);
+      const chance = typeof player.drawWeight === "number" && totalWeight > 0
+        ? Math.max(0, player.drawWeight) / totalWeight * 100
+        : undefined;
+      const facts = [
+        typeof player.drawWeight === "number" ? `${player.drawWeight.toFixed(2)}× draw weight` : undefined,
+        player.drawRank ? `#${player.drawRank} of ${eligible.length}` : undefined,
+      ].filter(Boolean).join(" · ");
+      return {
+        headline: chance === undefined ? "Eligible for the next draw" : `${chance.toFixed(1)}% draw share at last check`,
+        detail: facts ? `${facts} · Actual odds update until the chain ends; the draw is random.` : "Actual odds update until the chain ends; the draw is random.",
+      };
+    }
+    if (drawStatus === "already-drawn-this-pass" || drawStatus.includes("next-pass")) {
+      return { headline: "Done for this pass", detail: "Eligible again next pass if you are still trading." };
+    }
+    return { headline: "Waiting for draw status" };
+  }
+  return { headline: "No scheduled turn now" };
+}
 
 function setGameInAddress(code: string) {
   const url = new URL(window.location.href);
@@ -129,8 +188,13 @@ function PlayerLobby({ snapshot, onRefresh }: { snapshot: NormalizedSnapshot; on
       <Panel title="You’re in" subtitle="The host will freeze the roster when everyone has joined.">
         <div className="lobby-you">
           <Person player={snapshot.players.find((p) => p.id === snapshot.ownPlayerId)} prominent />
-          <PhotoControl endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/photo`} label="Add your photo" onSaved={onRefresh} />
-          <p>Your photo appears beside your name in this game, including on the shared screen. You can skip it.</p>
+          <details className="player-profile-disclosure">
+            <summary>Add your optional photo</summary>
+            <div className="player-profile-disclosure__body">
+              <p>Your photo appears beside your name in this game and on the shared screen.</p>
+              <PhotoControl endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/photo`} label="Add your photo" onSaved={onRefresh} />
+            </div>
+          </details>
         </div>
       </Panel>
       <Panel title="Who’s here" subtitle={`${snapshot.players.length} joined`}>
@@ -145,45 +209,63 @@ function OwnStatus({ snapshot }: { snapshot: NormalizedSnapshot }) {
   const me = snapshot.players.find((player) => player.id === snapshot.ownPlayerId);
   const ownGift = snapshot.gifts.find((gift) => gift.id === (snapshot.ownGiftId ?? me?.giftId));
   const decider = snapshot.players.find((player) => player.id === snapshot.decisionPlayerId);
+  const scheduled = snapshot.players.find((player) => player.id === snapshot.scheduledPlayerId);
+  const isMyDecision = Boolean(me && decider?.id === me.id);
+  const turn = playerTurnSummary(snapshot, me?.id);
+  const round2 = snapshot.phase.toLowerCase().includes("round2");
   return (
-    <section className="own-status">
-      <div>
+    <section className={`own-status ${isMyDecision ? "own-status--action" : ""}`} aria-label="Current game status">
+      <div className="own-status__now">
+        <p className="eyebrow">{isMyDecision ? "Your decision — acting now" : "Acting now"}</p>
+        <Person player={decider} prominent={isMyDecision} />
+        <span className="own-status__instruction">
+          {isMyDecision ? "Tell the host your choice." : decider ? "No phone action needed." : "Waiting for the next decision."}
+        </span>
+        {scheduled && <span className="own-status__scheduled-line">Scheduled turn: <b>{scheduled.name}</b> ({scheduled.pronouns})</span>}
+      </div>
+      <div className="own-status__turn">
+        <p className="eyebrow">Your turn</p>
+        <strong>{turn.headline}</strong>
+        {turn.detail && <span>{turn.detail}</span>}
+      </div>
+      <div className="own-status__gift">
         <p className="eyebrow">Your gift</p>
         <strong>{ownGift?.name ?? me?.giftName ?? "Waiting for your opening"}</strong>
         <span>{ownGift?.state ?? me?.status}</span>
       </div>
-      <div>
-        <p className="eyebrow">Deciding now</p>
-        <Person player={decider} />
-      </div>
-      <PhaseBadge phase={snapshot.phase} />
+      {round2 && <div className="own-status__tokens"><SwapTokens count={me?.tokens ?? 0} /></div>}
+      <div className="own-status__phase"><PhaseBadge phase={snapshot.phase} /></div>
     </section>
   );
 }
 
-function Explorer({ snapshot }: { snapshot: NormalizedSnapshot }) {
-  const preferenceKey = `elephant-explorer-${snapshot.id}`;
-  const savedTab = sessionStorage.getItem(`${preferenceKey}-tab`);
-  const [tab, setTab] = useState<"gifts" | "players">(savedTab === "players" ? "players" : "gifts");
-  const [search, setSearch] = useState(() => sessionStorage.getItem(`${preferenceKey}-search`) ?? "");
+type DirectoryMode = "gifts" | "players";
+
+function DirectoryView({
+  snapshot,
+  mode,
+  search,
+  onSearch,
+  onNavigate,
+}: {
+  snapshot: NormalizedSnapshot;
+  mode: DirectoryMode;
+  search: string;
+  onSearch: (value: string) => void;
+  onNavigate: (mode: DirectoryMode, search: string) => void;
+}) {
+  const preferenceKey = `elephant-directory-${snapshot.id}`;
   const [unlockedOnly, setUnlockedOnly] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
-  function choose(next: "gifts" | "players") {
-    setTab(next);
-    sessionStorage.setItem(`${preferenceKey}-tab`, next);
-  }
   function followHolder(gift: (typeof snapshot.gifts)[number]) {
-    choose("players");
-    setSearch(gift.holderName);
+    onNavigate("players", gift.holderName);
   }
   function followGift(player: (typeof snapshot.players)[number]) {
-    choose("gifts");
-    setSearch(player.giftName ?? "");
+    onNavigate("gifts", player.giftName ?? "");
   }
-  useEffect(() => sessionStorage.setItem(`${preferenceKey}-search`, search), [preferenceKey, search]);
   useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = Number(sessionStorage.getItem(`${preferenceKey}-${tab}-scroll`) ?? 0);
-  }, [preferenceKey, tab]);
+    if (scrollRef.current) scrollRef.current.scrollTop = Number(sessionStorage.getItem(`${preferenceKey}-${mode}-scroll`) ?? 0);
+  }, [preferenceKey, mode]);
   const query = search.trim().toLocaleLowerCase();
   const gifts = snapshot.gifts.filter((gift) => `${gift.name} ${gift.holderName}`.toLocaleLowerCase().includes(query));
   const players = snapshot.players.filter((player) => {
@@ -192,23 +274,18 @@ function Explorer({ snapshot }: { snapshot: NormalizedSnapshot }) {
     return searchMatch && unlockedMatch;
   });
   return (
-    <Panel className="explorer-panel" title="Find a gift or player" actions={(
-      <div className="segmented" role="tablist">
-        <button className={tab === "gifts" ? "is-active" : ""} onClick={() => choose("gifts")} role="tab" aria-selected={tab === "gifts"}>Gifts</button>
-        <button className={tab === "players" ? "is-active" : ""} onClick={() => choose("players")} role="tab" aria-selected={tab === "players"}>Players</button>
-      </div>
-    )}>
-      <div className="explorer-tools">
-        <SearchBox value={search} onChange={setSearch} placeholder={tab === "gifts" ? "Search gifts or box color" : "Search players"} />
-        {tab === "players" && snapshot.phase.toLowerCase().includes("round3") && (
+    <Panel className="player-directory" title={mode === "gifts" ? "Gifts" : "Players"} subtitle={mode === "gifts" ? `${gifts.length} shown` : `${players.length} shown`}>
+      <div className="player-directory__tools">
+        <SearchBox value={search} onChange={onSearch} placeholder={mode === "gifts" ? "Search gifts or holders" : "Search players or gifts"} />
+        {mode === "players" && snapshot.phase.toLowerCase().includes("round3") && (
           <label className="check-control"><input type="checkbox" checked={unlockedOnly} onChange={(event) => setUnlockedOnly(event.target.checked)} /> Unlocked gifts</label>
         )}
       </div>
-      <div ref={scrollRef} className="explorer-scroll" onScroll={(event) => sessionStorage.setItem(`${preferenceKey}-${tab}-scroll`, String(event.currentTarget.scrollTop))}>
-        {tab === "gifts" && snapshot.phase.toLowerCase().includes("round2") && !snapshot.gifts.some((gift) => /shielded/i.test(gift.state)) && (
+      <div ref={scrollRef} className="player-directory__scroll" onScroll={(event) => sessionStorage.setItem(`${preferenceKey}-${mode}-scroll`, String(event.currentTarget.scrollTop))}>
+        {mode === "gifts" && snapshot.phase.toLowerCase().includes("round2") && !snapshot.gifts.some((gift) => /shielded/i.test(gift.state)) && (
           <Notice tone="info">No gift shielded</Notice>
         )}
-        {tab === "gifts"
+        {mode === "gifts"
           ? <GiftRows gifts={gifts} onHolderSelect={followHolder} />
           : <PlayerRows players={players} ownPlayerId={snapshot.ownPlayerId} phase={snapshot.phase} onGiftSelect={followGift} />}
       </div>
@@ -354,12 +431,22 @@ function Feedback({ snapshot, onSaved }: { snapshot: NormalizedSnapshot; onSaved
   );
 }
 
+type PlayerSection = DirectoryMode | "live" | "pool" | "results" | "more";
+
+function isPlayerSection(value: string | null): value is PlayerSection {
+  return value === "gifts" || value === "players" || value === "live" || value === "pool" || value === "results" || value === "more";
+}
+
 function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnapshot; onRefresh: () => Promise<void>; onSaved: (value: unknown) => void }) {
   const rawPlayer = asRecord(pick(snapshot.raw, "player", "self", "private"));
   const giftUpload = asRecord(pick(rawPlayer, "giftPhotoUpload", "pendingGiftPhoto"));
   const giftUploadId = text(pick(giftUpload, "giftId"));
   const giftUploadName = text(pick(giftUpload, "giftName", "name"));
-  const results = snapshot.phase.toLowerCase().includes("reveal") || snapshot.phase.toLowerCase().includes("settlement") || snapshot.phase.toLowerCase().includes("finished");
+  const phase = snapshot.phase.toLowerCase();
+  const results = phase.includes("reveal") || phase.includes("settlement") || phase.includes("finished");
+  const gameOver = playerFeedbackOpen(snapshot);
+  const finished = phase.includes("finished");
+  const poolAvailable = phase.includes("round3") || results;
   const inspectedBoxColors = asArray(pick(rawPlayer, "inspectedBoxColors")).filter((value): value is string => typeof value === "string");
   const revealedBoxContents = asRecord(pick(rawPlayer, "revealedBoxContents"));
   const [skippedGiftPhotoId, setSkippedGiftPhotoId] = useState<string>();
@@ -369,54 +456,191 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
   const winnerId = text(pick(snapshot.settlement ?? {}, "poolWinnerId"));
   const zonkHolder = asRecord(pick(snapshot.settlement ?? {}, "zonkHolder"));
   const viewerHasZonk = text(pick(zonkHolder, "kind")) === "player" && text(pick(zonkHolder, "playerId")) === snapshot.ownPlayerId;
+  const ownPlayer = snapshot.players.find((player) => player.id === snapshot.ownPlayerId);
+  const ownFinalGift = snapshot.gifts.find((gift) => gift.id === snapshot.ownGiftId)?.name ?? ownPlayer?.giftName ?? "Your final gift";
+  const viewStorageKey = `elephant-player-view-${snapshot.id}`;
+  const searchStorageKey = `elephant-player-search-${snapshot.id}`;
+  const [activeSection, setActiveSection] = useState<PlayerSection>(() => {
+    const saved = sessionStorage.getItem(viewStorageKey);
+    if (gameOver) return "results";
+    if (isPlayerSection(saved) && saved !== "results" && (saved !== "pool" || poolAvailable)) return saved;
+    return "gifts";
+  });
+  const [directorySearches, setDirectorySearches] = useState<Record<DirectoryMode, string>>(() => ({
+    gifts: sessionStorage.getItem(`${searchStorageKey}-gifts`) ?? "",
+    players: sessionStorage.getItem(`${searchStorageKey}-players`) ?? "",
+  }));
+  const previousGameOver = useRef(gameOver);
+  const previousFinished = useRef(finished);
+
+  function chooseSection(section: PlayerSection) {
+    setActiveSection(section);
+    sessionStorage.setItem(viewStorageKey, section);
+  }
+
+  function setDirectorySearch(mode: DirectoryMode, value: string) {
+    setDirectorySearches((current) => ({ ...current, [mode]: value }));
+    sessionStorage.setItem(`${searchStorageKey}-${mode}`, value);
+  }
+
+  function navigateDirectory(mode: DirectoryMode, value: string) {
+    setDirectorySearch(mode, value);
+    chooseSection(mode);
+  }
+
+  useEffect(() => {
+    const gameOverJustOpened = gameOver && !previousGameOver.current;
+    const gameJustFinished = finished && !previousFinished.current;
+    if (gameOverJustOpened || gameJustFinished) {
+      chooseSection("results");
+      window.requestAnimationFrame(() => document.getElementById("game-over-heading")?.scrollIntoView({ block: "start" }));
+    }
+    if (!poolAvailable && activeSection === "pool") chooseSection("gifts");
+    if (!results && activeSection === "results") chooseSection("gifts");
+    previousGameOver.current = gameOver;
+    previousFinished.current = finished;
+  }, [gameOver, finished, results, poolAvailable, activeSection]);
+
+  const sections: { id: PlayerSection; label: string; attention?: boolean }[] = [
+    { id: "gifts", label: "Gifts" },
+    { id: "players", label: "Players" },
+    ...(!gameOver ? [{ id: "live" as const, label: "Game" }] : []),
+    ...(poolAvailable ? [{ id: "pool" as const, label: "Pool", attention: snapshot.poolOpen }] : []),
+    ...(results ? [{ id: "results" as const, label: "Results", attention: gameOver && !snapshot.feedbackSubmitted }] : []),
+    { id: "more", label: "More" },
+  ];
+
+  function moveTab(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % sections.length;
+    if (event.key === "ArrowLeft") nextIndex = (index - 1 + sections.length) % sections.length;
+    if (event.key === "Home") nextIndex = 0;
+    if (event.key === "End") nextIndex = sections.length - 1;
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const next = sections[nextIndex].id;
+    chooseSection(next);
+    window.requestAnimationFrame(() => document.getElementById(`player-tab-${next}`)?.focus());
+  }
+
   return (
     <div className="player-game">
-      <OwnStatus snapshot={snapshot} />
-      <Panel title="Your player photo" subtitle="Replace or remove the photo shown beside your name at any time.">
-        <PhotoControl endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/photo`} label="Choose a photo" onSaved={onRefresh} />
-      </Panel>
+      {!gameOver && <OwnStatus snapshot={snapshot} />}
       {inspectedBoxColors.length > 0 && !results && (
         <Notice tone="warning">
           <strong>You inspected {inspectedBoxColors.map((color) => `${color[0]?.toUpperCase()}${color.slice(1)}`).join(" and ")} privately</strong>
           <span>Use what you saw in the physical box. You may tell the truth, bluff, or keep it to yourself—don’t show the contents to the room.</span>
         </Notice>
       )}
-      {giftUploadId && giftUploadId !== skippedGiftPhotoId && snapshot.phase.toLowerCase().includes("opening") && (
+      {giftUploadId && giftUploadId !== skippedGiftPhotoId && phase.includes("opening") && (
         <Panel title={`Add a photo of ${giftUploadName || "your opened gift"}`} subtitle="You can do this now, choose from your library, or skip. The host can keep moving.">
-          <PhotoControl endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/gifts/${encodeURIComponent(giftUploadId)}/photo`} label="Add gift photo" onSaved={onRefresh} canRemove={false} />
+          <PhotoControl endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/gifts/${encodeURIComponent(giftUploadId)}/photo`} label="Add gift photo" onSaved={onRefresh} canRemove={false} facing="environment" />
           <button className="text-button" type="button" onClick={() => setSkippedGiftPhotoId(giftUploadId)}>Skip for now</button>
         </Panel>
       )}
-      {(snapshot.phase.toLowerCase().includes("opening") || snapshot.phase.toLowerCase().includes("round2")) && (
-        <Panel title="Public order"><PublicOrder snapshot={snapshot} /></Panel>
-      )}
-      {snapshot.phase.toLowerCase().includes("round3") && (
-        <Panel title="Round 3 initiative" subtitle={`${tradingCount} players still trading · ${pendingCount} still to be drawn this pass`}>
-          <PlayerRows players={snapshot.players} ownPlayerId={snapshot.ownPlayerId} phase={snapshot.phase} />
-        </Panel>
-      )}
-      <Explorer snapshot={snapshot} />
-      {(snapshot.phase.toLowerCase().includes("round3") || results) && <Pool snapshot={snapshot} onSaved={onSaved} />}
-      {results && !snapshot.revealed && (
-        <Notice tone="info">The exchange and zonk pool are closed. The host will reveal the Mystery Boxes.</Notice>
-      )}
-      {results && snapshot.revealed && (
-        <>
-          <Panel title="Final result">
-            <div className="result-card">
-              <strong>{snapshot.gifts.find((gift) => gift.id === snapshot.ownGiftId)?.name ?? "Your final gift"}</strong>
-              <p>Red: {result.redResult} · Blue: {result.blueResult}</p>
-              {viewerHasZonk && <p>You finished holding the zonk.</p>}
-              {winnerId === snapshot.ownPlayerId ? <p>You won the zonk pool with the earliest uninterrupted correct pick.</p> : <p>{result.poolMessage}</p>}
-              {result.prizeMessage && <p>{result.prizeMessage}</p>}
-              {Object.keys(revealedBoxContents).length > 0 && (
-                <p className="muted">The public reveal confirmed {Object.entries(revealedBoxContents).map(([color, contents]) => `${color}: ${String(contents)}`).join(" · ")}.</p>
-              )}
-            </div>
+      <nav className="player-tabs" aria-label="Player views" role="tablist">
+        {sections.map((section, index) => (
+          <button
+            className={activeSection === section.id ? "is-active" : ""}
+            id={`player-tab-${section.id}`}
+            key={section.id}
+            type="button"
+            role="tab"
+            aria-selected={activeSection === section.id}
+            aria-controls="player-view-panel"
+            tabIndex={activeSection === section.id ? 0 : -1}
+            onClick={() => chooseSection(section.id)}
+            onKeyDown={(event) => moveTab(event, index)}
+          >
+            {section.label}
+            {section.attention && <span className="player-tabs__attention" aria-label="open"> •</span>}
+          </button>
+        ))}
+      </nav>
+      <section
+        className={`player-tab-panel player-tab-panel--${activeSection}`}
+        id="player-view-panel"
+        role="tabpanel"
+        aria-labelledby={`player-tab-${activeSection}`}
+        tabIndex={0}
+      >
+        {(activeSection === "gifts" || activeSection === "players") && (
+          <DirectoryView
+            snapshot={snapshot}
+            mode={activeSection}
+            search={directorySearches[activeSection]}
+            onSearch={(value) => setDirectorySearch(activeSection, value)}
+            onNavigate={navigateDirectory}
+          />
+        )}
+        {activeSection === "live" && (
+          <>
+            {(phase.includes("opening") || phase.includes("round2")) && (
+              <Panel title="Turn order"><PublicOrder snapshot={snapshot} /></Panel>
+            )}
+            {phase.includes("round3") && (
+              <Panel title="Round 3 draw" subtitle={`${tradingCount} players still trading · ${pendingCount} waiting to be drawn this pass`}>
+                <div className="player-live-summary">
+                  <p>Draw weights and pass status stay public throughout the round.</p>
+                  <button className="button button--quiet" type="button" onClick={() => chooseSection("players")}>View player weights</button>
+                </div>
+              </Panel>
+            )}
+            {!phase.includes("opening") && !phase.includes("round2") && !phase.includes("round3") && (
+              <Panel title="Game status">
+                <p className="empty-copy">{results ? "Trading is finished. Open Results for the reveal and pool outcome." : "The host is preparing the next round."}</p>
+              </Panel>
+            )}
+          </>
+        )}
+        {activeSection === "pool" && poolAvailable && <Pool snapshot={snapshot} onSaved={onSaved} />}
+        {activeSection === "results" && results && (
+          <>
+            {!gameOver && <Notice tone="info">The exchange and zonk pool are closed. The host will reveal the Mystery Boxes.</Notice>}
+            {gameOver && (
+              <>
+                <header className="game-over-hero" aria-live="polite">
+                  <p className="eyebrow">Final gifts are in</p>
+                  <h2 id="game-over-heading">Game over</h2>
+                  <p>See your result, then tell the host how the exchange went. Feedback is optional and private from other players.</p>
+                  <div className="game-over-hero__summary">
+                    <span>Your final gift</span>
+                    <strong>{ownFinalGift}</strong>
+                    <small>{viewerHasZonk ? "You finished holding the zonk." : winnerId === snapshot.ownPlayerId ? "You won the zonk pool." : result.poolMessage}</small>
+                  </div>
+                  <div className="game-over-hero__links" aria-label="Browse final game details">
+                    <button className="text-button" type="button" onClick={() => chooseSection("gifts")}>View gifts</button>
+                    <button className="text-button" type="button" onClick={() => chooseSection("players")}>View players</button>
+                  </div>
+                </header>
+                <Feedback snapshot={snapshot} onSaved={onSaved} />
+                <Panel title="Final result">
+                  <div className="result-card">
+                    <strong>{ownFinalGift}</strong>
+                    <p>Red: {result.redResult} · Blue: {result.blueResult}</p>
+                    {viewerHasZonk && <p>You finished holding the zonk.</p>}
+                    {winnerId === snapshot.ownPlayerId ? <p>You won the zonk pool with the earliest uninterrupted correct pick.</p> : <p>{result.poolMessage}</p>}
+                    {result.prizeMessage && <p>{result.prizeMessage}</p>}
+                    {Object.keys(revealedBoxContents).length > 0 && (
+                      <p className="muted">The public reveal confirmed {Object.entries(revealedBoxContents).map(([color, contents]) => `${color}: ${String(contents)}`).join(" · ")}.</p>
+                    )}
+                  </div>
+                </Panel>
+              </>
+            )}
+          </>
+        )}
+        {activeSection === "more" && (
+          <Panel title="Profile" subtitle="Your photo is optional and public to this game.">
+            <PhotoControl
+              endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/photo`}
+              label="Change your photo"
+              onSaved={onRefresh}
+              canRemove={Boolean(ownPlayer?.photoUrl || ownPlayer?.photoRevision)}
+            />
           </Panel>
-          <Feedback snapshot={snapshot} onSaved={onSaved} />
-        </>
-      )}
+        )}
+      </section>
     </div>
   );
 }

@@ -11,6 +11,26 @@ function answer(host: Page, button: string | RegExp) {
   });
 }
 
+async function expectPageFitsPhone(page: Page) {
+  const overflow = await page.evaluate(() => {
+    const root = document.documentElement;
+    const rows = Array.from(document.querySelectorAll<HTMLElement>(".player-row, .gift-row, .player-tabs"));
+    return Math.max(root.scrollWidth - root.clientWidth, ...rows.map((row) => row.scrollWidth - row.clientWidth));
+  });
+  expect(overflow).toBeLessThanOrEqual(1);
+}
+
+async function saveCrop(page: Page) {
+  await expect(page.getByRole("heading", { name: "Crop photo", exact: true })).toBeVisible();
+  await expectPageFitsPhone(page);
+  const [response] = await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith("/photo") && response.request().method() === "PUT"),
+    page.getByRole("button", { name: "Save photo", exact: true }).click(),
+  ]);
+  expect(response.ok(), await response.text()).toBe(true);
+  return response.json();
+}
+
 test("complete game from host, phone and reconnected room windows", async ({ page: host, browser }) => {
   const errors: string[] = [];
   const monitor = (page: Page) => page.on("pageerror", (error) => errors.push(error.message));
@@ -52,16 +72,18 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
 
   const seats = [["Maya", "she/her"], ["Lee", "they/them"], ["Jo", "he/him"]];
   const phones: Page[] = [];
-  for (const [name, pronouns] of seats) {
-    const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  for (const [index, [name, pronouns]] of seats.entries()) {
+    const phone = await browser.newPage({ viewport: { width: index === 0 ? 320 : 390, height: 640 }, isMobile: true, hasTouch: true });
     phones.push(phone);
     monitor(phone);
     await phone.goto(joinUrl);
     await phone.getByLabel("Your display name").fill(name);
+    await expectPageFitsPhone(phone);
     await expect(phone.getByRole("button", { name: "Join game" })).toBeDisabled();
     await phone.getByLabel("Your pronouns").fill(pronouns);
     await phone.getByRole("button", { name: "Join game" }).click();
     await expect(phone.getByRole("heading", { name: /You.re in/ })).toBeVisible();
+    await expectPageFitsPhone(phone);
   }
   const phone = phones[0]!;
   await phone.reload();
@@ -77,13 +99,63 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
     return canvas.toDataURL("image/png").split(",")[1]!;
   });
   const fixturePhoto = { name: "rehearsal.png", mimeType: "image/png", buffer: Buffer.from(sampleImage, "base64") };
-  const [portrait] = await Promise.all([
-    phone.waitForResponse((response) => response.url().endsWith("/photo") && response.request().method() === "PUT"),
-    phone.getByLabel("Add your photo", { exact: true }).setInputFiles(fixturePhoto),
-  ]);
-  expect(portrait.ok()).toBe(true);
-  expect(await portrait.json()).toMatchObject({ width: 256, height: 192 });
-  await expect(room.locator('[aria-label="Maya photo"] img')).toHaveAttribute("src", /^data:image\/jpeg/);
+  await phone.getByText("Add your optional photo", { exact: true }).click();
+  const filePicker = phone.getByLabel("Add your photo", { exact: true });
+  const roomPortrait = room.locator('[aria-label="Maya photo"] img');
+  await filePicker.setInputFiles(fixturePhoto);
+  await expect(phone.getByRole("heading", { name: "Crop photo", exact: true })).toBeVisible();
+  await expect(roomPortrait).toHaveCount(0);
+  await phone.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(roomPortrait).toHaveCount(0);
+  await filePicker.setInputFiles(fixturePhoto);
+  await phone.getByRole("slider", { name: "Zoom", exact: true }).fill("1.25");
+  expect(await saveCrop(phone)).toMatchObject({ width: 256, height: 256 });
+  await expect(roomPortrait).toHaveJSProperty("naturalWidth", 256);
+  await expect(roomPortrait).toHaveJSProperty("naturalHeight", 256);
+  await expect(phone.locator('[aria-label="Maya photo"] img').first()).toHaveJSProperty("naturalWidth", 256);
+  const libraryPhotoSrc = await roomPortrait.getAttribute("src");
+
+  await phone.evaluate(() => {
+    Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+      configurable: true,
+      value: async () => { throw new DOMException("Camera permission denied", "NotAllowedError"); },
+    });
+  });
+  await phone.getByRole("button", { name: "Use camera", exact: true }).click();
+  await expect(phone.getByRole("alert")).toContainText("Camera access is blocked");
+  await expect(phone.getByLabel("Add your photo", { exact: true })).toBeEnabled();
+
+  await phone.evaluate(() => {
+    Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+      configurable: true,
+      value: async () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 640;
+        canvas.height = 360;
+        const context = canvas.getContext("2d")!;
+        const stream = canvas.captureStream(12);
+        const [track] = stream.getVideoTracks();
+        const frames = window.setInterval(() => {
+          if (track.readyState === "ended") window.clearInterval(frames);
+          else {
+            context.fillStyle = "#357146";
+            context.fillRect(0, 0, canvas.width, canvas.height);
+          }
+        }, 80);
+        return stream;
+      },
+    });
+  });
+  await phone.getByRole("button", { name: "Use camera", exact: true }).click();
+  const takePhoto = phone.getByRole("button", { name: "Take photo", exact: true });
+  await expect(takePhoto).toBeEnabled();
+  const preview = phone.locator(".camera-preview video");
+  const stream = await preview.evaluateHandle((video: HTMLVideoElement) => video.srcObject as MediaStream);
+  await takePhoto.click();
+  expect(await saveCrop(phone)).toMatchObject({ width: 256, height: 256 });
+  expect(await stream.evaluate((media) => media.getTracks().every((track) => track.readyState === "ended"))).toBe(true);
+  await expect(roomPortrait).not.toHaveAttribute("src", libraryPhotoSrc!);
+  await expect(roomPortrait).toHaveJSProperty("naturalHeight", 256);
   await phone.getByRole("button", { name: "Remove photo" }).click();
   await expect(room.locator('[aria-label="Maya photo"] img')).toHaveCount(0);
   await answer(host, "Freeze roster & start Round 1");
@@ -103,15 +175,28 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
       const openerPhone = phones[seats.findIndex(([displayName]) => displayName === opener.name)]!;
       await openerPhone.getByRole("button", { name: "Refresh", exact: true }).click();
       await expect(openerPhone.getByRole("heading", { name: "Add a photo of Lamp" })).toBeVisible();
-      const [giftPhoto] = await Promise.all([
-        openerPhone.waitForResponse((response) => /\/gifts\/[^/]+\/photo$/.test(response.url()) && response.request().method() === "PUT"),
-        openerPhone.getByLabel("Add gift photo", { exact: true }).setInputFiles(fixturePhoto),
-      ]);
-      expect(giftPhoto.ok()).toBe(true);
+      await openerPhone.getByLabel("Add gift photo", { exact: true }).setInputFiles(fixturePhoto);
+      expect(await saveCrop(openerPhone)).toMatchObject({ width: 256, height: 256 });
     }
   }
   let state = await answer(host, "Start Round 2");
   const beforeSwap = state.publicBoard.gifts.find((gift: { name: string }) => gift.name === "Lamp");
+  await host.getByRole("tab", { name: "Gifts", exact: true }).click();
+  const giftDirectory = host.getByRole("tabpanel", { name: "Gifts" });
+  await expect(giftDirectory.locator(".gift-row").filter({ hasText: "Lamp" }).locator("img")).toHaveJSProperty("naturalWidth", 256);
+  await host.getByRole("tab", { name: "Players", exact: true }).click();
+  await expect(host.getByRole("tabpanel", { name: "Players" }).getByText("Maya", { exact: true })).toBeVisible();
+  await expect(host.getByRole("button", { name: "Pass", exact: true })).toBeInViewport();
+  const taker = state.publicBoard.players.find((player: { id: string }) => player.id === state.snapshot.round2.scheduledPlayerId);
+  const myPlayer = state.publicBoard.players.find((player: { name: string }) => player.name === "Maya");
+  const takerRow = phone.locator(".player-row").filter({ has: phone.getByText(taker.name, { exact: true }) });
+  await phone.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(phone.locator(".own-status__now")).toContainText(taker.name);
+  await expect(phone.locator(".own-status__turn")).toContainText("Your turn");
+  await expect(phone.locator(".own-status").getByRole("img", { name: `Swap tokens: ${myPlayer.tokens}` })).toBeVisible();
+  await phone.getByRole("tab", { name: "Players", exact: true }).click();
+  await expect(takerRow.getByRole("img", { name: `Swap tokens: ${taker.tokens}` })).toHaveCount(1);
+  await expect(takerRow.locator(".swap-tokens__icon")).toHaveCount(taker.tokens);
   const targetRows = host.locator("button.gift-row--button");
   const firstTarget = beforeSwap.holderId === state.snapshot.round2.scheduledPlayerId
     ? targetRows.first() : targetRows.filter({ hasText: "Lamp" });
@@ -119,18 +204,29 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   state = await answer(host, "Swap");
   expect(state.snapshot.round2.scheduledPlayerId).not.toBe(state.snapshot.round2.decidingPlayerId);
   const afterSwap = state.publicBoard.gifts.find((gift: { id: string }) => gift.id === beforeSwap.id);
+  const decider = state.publicBoard.players.find((player: { id: string }) => player.id === state.snapshot.round2.decidingPlayerId);
   expect(afterSwap.holderId).not.toBe(beforeSwap.holderId);
   await phone.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(phone.locator(".own-status__now")).toContainText(decider.name);
+  await expect(phone.locator(".own-status")).toContainText(/Scheduled turn/);
+  await expect(takerRow.locator(".swap-tokens__icon")).toHaveCount(taker.tokens - 1);
+  await phone.getByRole("tab", { name: "Gifts", exact: true }).click();
   const photographedGift = phone.locator(".gift-row").filter({ hasText: "Lamp" });
   await expect(photographedGift).toContainText(afterSwap.holderName);
-  await expect(photographedGift.locator("img")).toHaveAttribute("src", /^data:image\/jpeg/);
+  await expect(photographedGift.locator("img")).toHaveJSProperty("naturalWidth", 256);
+  await expect(photographedGift.locator("img")).toHaveCSS("border-radius", "50%");
+  await expectPageFitsPhone(phone);
   while (state.snapshot.game.phase === "round2") state = await answer(host, "Pass");
 
   state = await answer(host, "Draw next scheduled player");
   await phone.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(phone.getByText(/Last checked/)).toBeVisible();
+  await expect(phone.getByText(/no offer · swap goes through/).first()).toBeVisible();
+  await expect(phone.getByText(/stays unlocked if the swap goes through/).first()).toBeVisible();
   await phone.getByRole("tab", { name: "Players" }).click();
   await expect(phone.getByText(/Draw weight/).first()).toBeVisible();
+  await expectPageFitsPhone(phone);
+  await phone.getByRole("tab", { name: /^Pool/ }).click();
   const pick = phone.getByLabel("Pick 1", { exact: true });
   await pick.selectOption({ index: 1 });
   await expect(phone.getByText(/Saved|Placed/).first()).toBeVisible();
@@ -157,6 +253,7 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   expect(bettorIndex).toBeGreaterThanOrEqual(0);
   const winningPhone = phones[bettorIndex]!;
   await winningPhone.getByRole("button", { name: "Refresh", exact: true }).click();
+  await winningPhone.getByRole("tab", { name: /^Pool/ }).click();
   await winningPhone.getByLabel("Pick 1", { exact: true }).selectOption(boxRecipient.id);
   await expect(winningPhone.getByText(/Saved · Placed/)).toBeVisible();
   await host.locator("button.gift-row--button").filter({ hasText: new RegExp(`Mystery Box ${zonkColor}`, "i") }).click();
@@ -175,13 +272,23 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   await expect(room.getByRole("heading", { name: /boxes are open/i })).toBeVisible();
   await expect(room.getByText(`${seats[bettorIndex]![0]} made the earliest uninterrupted correct pick.`)).toBeVisible();
   await phone.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(phone.getByRole("button", { name: "Give feedback" })).toBeVisible();
+  await phone.getByRole("tab", { name: "Players", exact: true }).click();
+
+  state = await answer(host, /Award Mystery Box/i);
+  expect(state.snapshot.game.phase).toBe("finished");
+  await phone.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(phone.getByRole("heading", { name: "Game over", exact: true })).toBeVisible();
+  await expect(phone.getByRole("button", { name: "Give feedback" })).toBeInViewport();
+  await expectPageFitsPhone(phone);
   await phone.getByRole("button", { name: "Give feedback" }).click();
   await phone.getByLabel("Somewhat happy", { exact: true }).check();
   await phone.getByRole("button", { name: "Submit feedback" }).click();
   await expect(phone.getByText(/saved privately/i)).toBeVisible();
+  await phone.reload();
+  await expect(phone.getByRole("heading", { name: "Game over", exact: true })).toBeVisible();
+  await expect(phone.getByText(/saved privately/i)).toBeVisible();
 
-  state = await answer(host, /Award Mystery Box/i);
-  expect(state.snapshot.game.phase).toBe("finished");
   const download = host.waitForEvent("download", { timeout: 10_000 }).catch(() => undefined);
   const [exportResponse] = await Promise.all([
     host.waitForResponse((response) => response.url().endsWith("/export")),
@@ -193,7 +300,9 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
     throw new Error("Successful export did not trigger a browser download.");
   }
   expect(downloaded.suggestedFilename()).toMatch(/^elephant-plus-.+\.json$/);
-  const replay = verifyExportLedger(await exportResponse.json());
+  const history = await exportResponse.json();
+  expect(history.feedback).toEqual([expect.objectContaining({ answers: { satisfaction: "somewhat_happy" } })]);
+  const replay = verifyExportLedger(history);
   expect(replay.projection.settlement?.poolWinnerId).toBe(state.snapshot.settlement.poolWinnerId);
   expect(replay.projection.settlement?.prizeGiftId).toBe(state.snapshot.settlement.prizeGiftId);
   expect(roomRequests).toEqual([]);

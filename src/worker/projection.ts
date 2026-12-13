@@ -232,16 +232,16 @@ function augmentPublic(state: GameState, asOf: string, joinUrl?: string): Record
             ? "Always unlocked"
             : "Available";
     const preview = previews.get(id);
-    const defenseOdds = preview?.defensiveOfferProbability
-      ?? (pendingDefense?.targetGiftId === id ? pendingDefense.defenseOdds : undefined);
+    const offer = pendingDefense?.targetGiftId === id ? pendingDefense : undefined;
     return {
       ...row,
       name: row.name ?? (gift?.kind === "ordinary" ? `Wrapped gift ${gift.wrappedNumber}` : undefined),
       holderId: holder?.playerId,
       holderName: holder?.name ?? (holder?.kind === "host" ? "Host" : "Unopened"),
       state: stateLabel,
-      defensiveLockOdds: defenseOdds,
-      takeLockOdds: preview?.takeLockProbabilityIfSwapGoesThrough,
+      defensiveLockOdds: preview?.defensiveOfferProbability ?? offer?.defenseOdds,
+      defensiveOfferPending: offer ? true : undefined,
+      takeLockOdds: preview?.takeLockProbabilityIfSwapGoesThrough ?? offer?.takeLockProbabilityIfSwapGoesThrough,
       unavailableReason: preview?.unavailableReason ?? unavailableReason(state, id, actorId),
     };
   });
@@ -311,6 +311,7 @@ export function playerSnapshot(
 ): Record<string, unknown> {
   const projection = getPlayerProjection(state, playerId, asOf);
   const viewer = projection.viewer as Record<string, unknown>;
+  const feedbackOpen = state.settlement?.revealed === true;
   const slots = state.pool.slotsByPlayer[playerId] ?? [];
   const photoRows = extras.photoRevisions as Array<{ kind?: string; subjectId?: string; present?: boolean }>;
   const openedGift = state.phase === "opening"
@@ -337,6 +338,7 @@ export function playerSnapshot(
       playerId,
       giftId: giftOfPlayer(state, playerId),
       giftPhotoUpload: openedGift?.kind === "ordinary" ? { giftId: openedGift.id, giftName: openedGift.name } : undefined,
+      feedbackOpen,
       feedbackSubmitted: extras.feedbackSubmitted,
     },
     pool: {
@@ -346,6 +348,7 @@ export function playerSnapshot(
       slots,
       leaderPlayerIds: (projection.pool as { favoritePlayerIds?: string[] } | undefined)?.favoritePlayerIds ?? [],
     },
+    feedbackOpen,
     feedbackSubmitted: extras.feedbackSubmitted,
     photoRevisions: extras.photoRevisions,
     joinUrl: extras.joinUrl,
