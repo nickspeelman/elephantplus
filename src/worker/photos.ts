@@ -48,11 +48,12 @@ export async function storePhoto(
   now: string,
 ): Promise<{ revision: number; width: number; height: number }> {
   const sanitized = sanitizeJpeg(new Uint8Array(source));
-  await db
+  const written = await db
     .prepare(
       `INSERT INTO photos
        (game_id, kind, subject_id, uploader_player_id, revision, jpeg, width, height, updated_at)
-       VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+       SELECT id, ?, ?, ?, 1, ?, ?, ?, ? FROM games
+        WHERE id = ? AND archived_at IS NULL
        ON CONFLICT(game_id, kind, subject_id) DO UPDATE SET
          uploader_player_id = excluded.uploader_player_id,
          revision = photos.revision + 1,
@@ -62,7 +63,6 @@ export async function storePhoto(
          updated_at = excluded.updated_at`,
     )
     .bind(
-      gameId,
       kind,
       subjectId,
       uploaderPlayerId,
@@ -70,8 +70,17 @@ export async function storePhoto(
       sanitized.width,
       sanitized.height,
       now,
+      gameId,
     )
     .run();
+  if (Number(written.meta.changes ?? 0) !== 1) {
+    const game = await db.prepare("SELECT archived_at FROM games WHERE id = ?")
+      .bind(gameId).first<{ archived_at: string | null }>();
+    if (game?.archived_at) {
+      throw new HttpError(409, "This game was closed by the host.", "game_archived", { archivedAt: game.archived_at });
+    }
+    throw new HttpError(500, "The photo could not be stored.", "photo_unconfirmed");
+  }
   const row = await db
     .prepare("SELECT revision FROM photos WHERE game_id = ? AND kind = ? AND subject_id = ?")
     .bind(gameId, kind, subjectId)
@@ -94,18 +103,27 @@ export async function removePhoto(
   uploaderPlayerId: string,
   now: string,
 ): Promise<number> {
-  await db
+  const written = await db
     .prepare(
       `INSERT INTO photos
        (game_id, kind, subject_id, uploader_player_id, revision, jpeg, width, height, updated_at)
-       VALUES (?, ?, ?, ?, 1, NULL, NULL, NULL, ?)
+       SELECT id, ?, ?, ?, 1, NULL, NULL, NULL, ? FROM games
+        WHERE id = ? AND archived_at IS NULL
        ON CONFLICT(game_id, kind, subject_id) DO UPDATE SET
          uploader_player_id = excluded.uploader_player_id,
          revision = photos.revision + 1,
          jpeg = NULL, width = NULL, height = NULL, updated_at = excluded.updated_at`,
     )
-    .bind(gameId, kind, subjectId, uploaderPlayerId, now)
+    .bind(kind, subjectId, uploaderPlayerId, now, gameId)
     .run();
+  if (Number(written.meta.changes ?? 0) !== 1) {
+    const game = await db.prepare("SELECT archived_at FROM games WHERE id = ?")
+      .bind(gameId).first<{ archived_at: string | null }>();
+    if (game?.archived_at) {
+      throw new HttpError(409, "This game was closed by the host.", "game_archived", { archivedAt: game.archived_at });
+    }
+    throw new HttpError(500, "The photo removal could not be stored.", "photo_unconfirmed");
+  }
   const row = await db
     .prepare("SELECT revision FROM photos WHERE game_id = ? AND kind = ? AND subject_id = ?")
     .bind(gameId, kind, subjectId)

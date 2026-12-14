@@ -20,6 +20,7 @@ import {
 } from "./auth";
 import { hmacDigest, randomId, randomToken, requestFingerprint, sha256, verifyPassword } from "./crypto";
 import {
+  archiveAndCreateGame,
   assertSessionGame,
   commitMainMutation,
   conditionalSessionInsert,
@@ -90,6 +91,50 @@ async function resolveGame(db: D1Database, identifier: string): Promise<GameRow>
   return row;
 }
 
+function assertGameActive(row: GameRow): void {
+  if (row.archived_at) {
+    throw new HttpError(409, "This game was closed by the host.", "game_archived", {
+      archivedAt: row.archived_at,
+    });
+  }
+}
+
+function applyArchiveProjection(row: GameRow, snapshot: Record<string, unknown>): void {
+  if (!row.archived_at) return;
+  const game = snapshot.game && typeof snapshot.game === "object"
+    ? snapshot.game as Record<string, unknown>
+    : {};
+  Object.assign(game, { archived: true, archivedAt: row.archived_at });
+  delete game.joinUrl;
+  snapshot.game = game;
+  delete snapshot.joinUrl;
+
+  const publicBoard = snapshot.publicBoard && typeof snapshot.publicBoard === "object"
+    ? snapshot.publicBoard as Record<string, unknown>
+    : {};
+  Object.assign(publicBoard, {
+    archived: true,
+    archivedAt: row.archived_at,
+    prompt: "This game has been closed by the host.",
+    decisionPlayerId: undefined,
+    decidingPlayerId: undefined,
+    scheduledPlayerId: undefined,
+    nextScheduledPlayerId: undefined,
+  });
+  delete publicBoard.joinUrl;
+  snapshot.publicBoard = publicBoard;
+
+  if (snapshot.host && typeof snapshot.host === "object") {
+    Object.assign(snapshot.host as Record<string, unknown>, {
+      prompt: "This game has been closed by the host.",
+      decisionPlayerId: undefined,
+      legalActions: [],
+      legalTargets: [],
+      pendingDefense: undefined,
+    });
+  }
+}
+
 async function buildHostEnvelope(
   env: Env,
   row: GameRow,
@@ -108,6 +153,7 @@ async function buildHostEnvelope(
     recentEvents: [...history, ...current].slice(-20),
     photoRevisions: await photoRevisions(env.DB, row.id),
   });
+  applyArchiveProjection(row, snapshot);
   const publicBoard = {
     ...(snapshot.publicBoard as Record<string, unknown>),
     eventCursor,
@@ -137,6 +183,7 @@ async function buildPlayerEnvelope(
     feedbackSubmitted: Boolean(feedback),
     joinUrl: joinUrl(env, state.code),
   });
+  applyArchiveProjection(row, snapshot);
   return { snapshot, publicBoard: snapshot.publicBoard };
 }
 
@@ -179,6 +226,7 @@ function mapHostCommand(state: GameState, body: Record<string, unknown>): GameCo
     case "ROUND_2_SWAP":
       return { type: "ROUND_2_SWAP", ...base, targetGiftId: requiredString(payload.targetGiftId, "targetGiftId") };
     case "ROUND_2_PASS": return { type, ...base };
+    case "START_ROUND_3": return { type, ...base };
     case "DRAW_ROUND_3": return { type, ...base };
     case "ROUND_3_TAKE": {
       const targetGiftId = requiredString(payload.targetGiftId, "targetGiftId");
@@ -371,6 +419,101 @@ app.post("/api/host/games", requireCsrf(), async (c) => {
   throw new HttpError(503, "A unique game code could not be allocated.", "code_allocation_failed");
 });
 
+app.post("/api/host/games/:game/close-and-new", requireCsrf(), async (c) => {
+  const body = await jsonBody(c);
+  const commandId = requiredString(body.commandId, "commandId");
+  if (body.confirmation !== "New Game") {
+    throw new HttpError(422, 'Type "New Game" exactly to close this game.', "confirmation_required");
+  }
+  const fingerprint = await requestFingerprint(body);
+  let archivedRow = await resolveGame(c.env.DB, c.req.param("game"));
+  const prior = await getStoredCommand(c.env.DB, archivedRow.id, commandId);
+  if (prior) {
+    if (prior.request_fingerprint !== fingerprint) {
+      throw new HttpError(409, "That command ID was already used for a different request.", "command_reused");
+    }
+    return c.json(JSON.parse(prior.result_json) as Record<string, unknown>, prior.http_status as 201);
+  }
+  const usedElsewhere = await c.env.DB.prepare(
+    "SELECT request_fingerprint, result_json, http_status FROM command_results WHERE command_id = ? AND actor_role = 'host' LIMIT 1",
+  ).bind(commandId).first<{ request_fingerprint: string; result_json: string; http_status: number }>();
+  if (usedElsewhere) {
+    if (usedElsewhere.request_fingerprint !== fingerprint) {
+      throw new HttpError(409, "That command ID was already used for another host action.", "command_reused");
+    }
+    return c.json(JSON.parse(usedElsewhere.result_json) as Record<string, unknown>, usedElsewhere.http_status as 201);
+  }
+  assertGameActive(archivedRow);
+
+  const at = now();
+  const auth = c.get("auth");
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const gameId = randomId("game");
+    const code = randomCode();
+    const seed = randomToken(32);
+    const result = createGame({ gameId, code, commandId }, await engineContext(seed, commandId, at));
+    const snapshot = hostSnapshot(result.state, at, {
+      joinUrl: joinUrl(c.env, code),
+      recentEvents: result.events
+        .filter((event) => event.visibility === "public")
+        .map((event) => ({ type: event.type, timestamp: event.at, data: event.data })),
+      photoRevisions: [],
+    });
+    const publicEvents = publicEventPayload(gameId, commandId, 0, result.events);
+    const eventCursor = result.events.length;
+    const publicBoard = { ...(snapshot.publicBoard as Record<string, unknown>), eventCursor };
+    snapshot.publicBoard = publicBoard;
+    snapshot.eventCursor = eventCursor;
+    const response = {
+      snapshot,
+      publicBoard,
+      publicEvents,
+      eventCursor,
+      archivedGameId: archivedRow.id,
+      archivedAt: at,
+      archivedEventCursor: archivedRow.ledger_sequence + 1,
+    };
+    try {
+      const committed = await archiveAndCreateGame(c.env.DB, {
+        archivedRow,
+        state: result.state,
+        events: result.events,
+        commandId,
+        fingerprint,
+        actor: { role: "host", id: null, sessionId: auth.id },
+        response,
+        rngSeed: seed,
+        config: { rulesVersion: result.state.rulesVersion, recoveryMinutes: 30 },
+        now: at,
+      });
+      if (committed) {
+        c.header("X-CSRF-Token", auth.csrfToken);
+        return c.json(response, 201);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/unique/iu.test(message) || attempt === 5) throw error;
+    }
+
+    const duplicate = await getStoredCommand(c.env.DB, archivedRow.id, commandId);
+    if (duplicate) {
+      if (duplicate.request_fingerprint !== fingerprint) {
+        throw new HttpError(409, "That command ID was already used for a different request.", "command_reused");
+      }
+      return c.json(JSON.parse(duplicate.result_json) as Record<string, unknown>, duplicate.http_status as 201);
+    }
+    const current = await getGameById(c.env.DB, archivedRow.id);
+    if (!current) throw new HttpError(404, "Game not found.", "game_not_found");
+    if (current.archived_at) {
+      throw new HttpError(409, "This game was already closed by the host.", "game_archived", {
+        archivedAt: current.archived_at,
+      });
+    }
+    archivedRow = current;
+  }
+  throw new HttpError(409, "The game kept changing while it was closed. Refresh and try again.", "version_conflict");
+});
+
 app.get("/api/host/games/:game/snapshot", async (c) => {
   const row = await resolveGame(c.env.DB, c.req.param("game"));
   const state = await hydrateState(c.env.DB, row);
@@ -381,6 +524,7 @@ app.get("/api/host/games/:game/snapshot", async (c) => {
 
 app.post("/api/host/games/:game/box-setup", requireCsrf(), async (c) => {
   const row = await resolveGame(c.env.DB, c.req.param("game"));
+  assertGameActive(row);
   const state = await hydrateState(c.env.DB, row);
   if (state.phase !== "lobby" && state.phase !== "opening") {
     throw new HttpError(409, "Mystery Box setup is available only before trading begins.", "box_setup_closed");
@@ -405,6 +549,7 @@ app.post("/api/host/games/:game/commands", requireCsrf(), async (c) => {
     if (stored.request_fingerprint !== fingerprint) throw new HttpError(409, "That command ID was already used.", "command_reused");
     return c.json(JSON.parse(stored.result_json) as Record<string, unknown>, stored.http_status as 200);
   }
+  assertGameActive(row);
   const usedElsewhere = await c.env.DB.prepare(
     "SELECT game_id, request_fingerprint FROM command_results WHERE command_id = ? AND actor_role = 'host' LIMIT 1",
   ).bind(commandId).first<{ game_id: string; request_fingerprint: string }>();
@@ -438,6 +583,7 @@ app.post("/api/host/games/:game/commands", requireCsrf(), async (c) => {
       return c.json(JSON.parse(duplicate.result_json) as Record<string, unknown>);
     }
     const current = await getGameById(c.env.DB, row.id);
+    if (current?.archived_at) assertGameActive(current);
     if (current && current.version === row.version && current.ledger_sequence !== row.ledger_sequence && attempt < 3) {
       row = current;
       continue;
@@ -451,6 +597,7 @@ app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), 
   const body = await jsonBody(c);
   const commandId = requiredString(body.commandId, "commandId");
   const row = await resolveGame(c.env.DB, c.req.param("game"));
+  assertGameActive(row);
   const player = await getPlayer(c.env.DB, row.id, c.req.param("player"));
   if (!player) throw new HttpError(404, "Player not found.", "player_not_found");
   const token = await hmacDigest(row.rng_seed, `recovery:${player.id}:${commandId}`);
@@ -464,16 +611,20 @@ app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), 
     const auth = c.get("auth");
     const statements = [
       c.env.DB.prepare(
-        "UPDATE recovery_tokens SET revoked_at = ? WHERE game_id = ? AND player_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
-      ).bind(at, row.id, player.id),
+        `UPDATE games SET ledger_sequence = ledger_sequence + 1, last_command_id = ?, updated_at = ?
+          WHERE id = ? AND archived_at IS NULL AND ledger_sequence = ?`,
+      ).bind(commandId, at, row.id, row.ledger_sequence),
+      c.env.DB.prepare(
+        `UPDATE recovery_tokens SET revoked_at = ?
+          WHERE game_id = ? AND player_id = ? AND consumed_at IS NULL AND revoked_at IS NULL
+            AND EXISTS (SELECT 1 FROM games WHERE id = ? AND last_command_id = ? AND archived_at IS NULL)`,
+      ).bind(at, row.id, player.id, row.id, commandId),
       c.env.DB.prepare(
         `INSERT INTO recovery_tokens
          (token_digest, game_id, player_id, generation, created_at, expires_at, consumed_at, consumed_by_session_id, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
-      ).bind(digest, row.id, player.id, player.session_generation + 1, at, expiresAt),
-      c.env.DB.prepare(
-        "UPDATE games SET ledger_sequence = ledger_sequence + 1, last_command_id = ?, updated_at = ? WHERE id = ?",
-      ).bind(commandId, at, row.id),
+         SELECT ?, ?, ?, ?, ?, ?, NULL, NULL, NULL
+           WHERE EXISTS (SELECT 1 FROM games WHERE id = ? AND last_command_id = ? AND archived_at IS NULL)`,
+      ).bind(digest, row.id, player.id, player.session_generation + 1, at, expiresAt, row.id, commandId),
       c.env.DB.prepare(
         `INSERT INTO events
          (id, game_id, sequence, timestamp, type, visibility, command_id, rules_version,
@@ -488,15 +639,20 @@ app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), 
         JSON.stringify([player.id]), row.id, commandId,
       ),
     ];
-    await c.env.DB.batch(statements);
+    const issued = await c.env.DB.batch(statements);
+    if (Number(issued[0]?.meta.changes ?? 0) !== 1) {
+      const current = await getGameById(c.env.DB, row.id);
+      if (current?.archived_at) assertGameActive(current);
+      throw new HttpError(409, "The game changed. Refresh before issuing a recovery link.", "version_conflict");
+    }
   }
   return c.json({ recoveryUrl: recoveryUrl(c.env, row.code, token), expiresAt: existing?.expires_at ?? new Date(Date.now() + 30 * 60 * 1000).toISOString() });
 });
 
 app.get("/api/host/games/:game/export", async (c) => {
   const row = await resolveGame(c.env.DB, c.req.param("game"));
-  if (row.phase !== "finished") {
-    throw new HttpError(409, "The post-game export is available after settlement is finished.", "export_not_ready");
+  if (row.phase !== "finished" && !row.archived_at) {
+    throw new HttpError(409, "The game export is available after settlement or after the game is closed.", "export_not_ready");
   }
   c.header("Content-Disposition", `attachment; filename="elephant-plus-${row.code}.json"`);
   c.header("X-CSRF-Token", c.get("auth").csrfToken);
@@ -518,6 +674,7 @@ app.post("/api/player/games/:code/join", async (c) => {
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const row = await getGameByCode(c.env.DB, c.req.param("code"));
     if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+    assertGameActive(row);
     const stored = await getStoredCommand(c.env.DB, row.id, commandId);
     if (stored) {
       if (stored.request_fingerprint !== fingerprint) throw new HttpError(409, "That command ID was already used.", "command_reused");
@@ -578,6 +735,7 @@ app.post("/api/player/recover", async (c) => {
   const digest = await sha256(token);
   const row = await getGameByCode(c.env.DB, code);
   if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  assertGameActive(row);
   const recovery = await c.env.DB.prepare(
     `SELECT player_id, generation, expires_at FROM recovery_tokens
       WHERE token_digest = ? AND game_id = ? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
@@ -589,8 +747,9 @@ app.post("/api/player/recover", async (c) => {
   const batch = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE recovery_tokens SET consumed_at = ?, consumed_by_session_id = ?
-        WHERE token_digest = ? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
-    ).bind(at, session.id, digest, at),
+        WHERE token_digest = ? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?
+          AND EXISTS (SELECT 1 FROM games WHERE id = ? AND archived_at IS NULL)`,
+    ).bind(at, session.id, digest, at, row.id),
     c.env.DB.prepare(
       `UPDATE players SET session_generation = ?, updated_at = ?
         WHERE game_id = ? AND id = ?
@@ -625,7 +784,11 @@ app.post("/api/player/recover", async (c) => {
       recovery.player_id, JSON.stringify([recovery.player_id]), recovery.player_id, row.id, commandId,
     ),
   ]);
-  if (Number(batch[0]?.meta.changes ?? 0) !== 1) throw new HttpError(410, "That recovery link was already used.", "recovery_used");
+  if (Number(batch[0]?.meta.changes ?? 0) !== 1) {
+    const current = await getGameById(c.env.DB, row.id);
+    if (current?.archived_at) assertGameActive(current);
+    throw new HttpError(410, "That recovery link was already used.", "recovery_used");
+  }
   const current = await getGameById(c.env.DB, row.id);
   if (!current) throw new HttpError(404, "Game not found.", "game_not_found");
   const state = await hydrateState(c.env.DB, current);
@@ -653,6 +816,7 @@ app.put("/api/player/games/:code/pool/:slot", requireCsrf(), async (c) => {
   const body = await jsonBody(c);
   const row = await getGameByCode(c.env.DB, c.req.param("code"));
   if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  assertGameActive(row);
   const auth = c.get("auth");
   assertSessionGame(auth, row.id);
   if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
@@ -715,6 +879,7 @@ app.post("/api/player/games/:code/feedback", requireCsrf(), async (c) => {
   const body = await jsonBody(c);
   const row = await getGameByCode(c.env.DB, c.req.param("code"));
   if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  assertGameActive(row);
   const auth = c.get("auth");
   assertSessionGame(auth, row.id);
   if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
@@ -727,8 +892,8 @@ app.post("/api/player/games/:code/feedback", requireCsrf(), async (c) => {
   await c.env.DB.prepare(
     `INSERT OR IGNORE INTO feedback
        (game_id, player_id, survey_version, answers_json, command_id, submitted_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-  ).bind(row.id, auth.playerId, surveyVersion, answersJson, commandId, now()).run();
+     SELECT ?, ?, ?, ?, ?, ? FROM games WHERE id = ? AND archived_at IS NULL`,
+  ).bind(row.id, auth.playerId, surveyVersion, answersJson, commandId, now(), row.id).run();
   const stored = await c.env.DB.prepare(
     `SELECT player_id, survey_version, answers_json, command_id
        FROM feedback
@@ -755,6 +920,7 @@ app.post("/api/player/games/:code/feedback", requireCsrf(), async (c) => {
 async function authorizePhotoUpload(c: Parameters<typeof app.fetch>[0] extends never ? never : any, kind: PhotoKind, subjectId: string) {
   const row = await getGameByCode(c.env.DB, c.req.param("code"));
   if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  assertGameActive(row);
   const auth = c.get("auth") as Variables["auth"];
   assertSessionGame(auth, row.id);
   if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");

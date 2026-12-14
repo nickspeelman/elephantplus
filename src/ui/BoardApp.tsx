@@ -13,6 +13,7 @@ import {
   type NormalizedSnapshot,
   type PublicEventView,
 } from "./model";
+import { ArchivedGame, RoundDivider } from "./RoundDivider";
 import "./board-layout.css";
 
 function eventLabel(event: PublicEventView): string {
@@ -182,17 +183,20 @@ function BoardPlay({ snapshot, event }: { snapshot: NormalizedSnapshot; event?: 
 }
 
 export default function BoardApp() {
-  const gameId = gameFromSearch();
+  const [gameId, setGameId] = useState(() => gameFromSearch());
   const [snapshot, setSnapshot] = useState<NormalizedSnapshot>();
   const [eventQueue, setEventQueue] = useState<PublicEventView[]>([]);
   const [currentEvent, setCurrentEvent] = useState<PublicEventView>();
   const [lastMessage, setLastMessage] = useState<number>();
   const [clock, setClock] = useState(Date.now());
   const channelRef = useRef<BroadcastChannel | undefined>(undefined);
+  const gameIdRef = useRef(gameId);
   const seenEventKeys = useRef(new Set<string>());
   const eventCursor = useRef(0);
   const knownSnapshot = useRef<{ version: number; cursor: number } | undefined>(undefined);
   const promptKey = useRef("");
+  const dividerVisible = useRef(false);
+  const archivedVisible = useRef(false);
   const reducedMotion = useMemo(() => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false, []);
 
   useEffect(() => {
@@ -200,15 +204,41 @@ export default function BoardApp() {
     return () => window.clearInterval(timer);
   }, []);
 
+  useEffect(() => { gameIdRef.current = gameId; }, [gameId]);
+
   useEffect(() => {
     if (!gameId || typeof BroadcastChannel === "undefined") return;
     const channel = new BroadcastChannel(`elephant-board-${gameId}`);
     channelRef.current = channel;
     channel.onmessage = (incoming: MessageEvent) => {
+      if (gameIdRef.current !== gameId) return;
       const message = asRecord(incoming.data);
       if (text(message.gameId) && text(message.gameId) !== gameId) return;
-      if (message.type === "snapshot") {
+      if (message.type === "game-replaced") {
+        const nextGameId = text(message.nextGameId);
+        const suppliedSnapshot = asRecord(message.snapshot);
+        if (!nextGameId || !Object.keys(suppliedSnapshot).length) return;
+        const next = normalizeSnapshot(suppliedSnapshot);
+        if (next.id !== nextGameId) return;
+        seenEventKeys.current.clear();
+        eventCursor.current = next.eventCursor;
+        knownSnapshot.current = { version: next.version, cursor: next.eventCursor };
+        promptKey.current = "";
+        dividerVisible.current = Boolean(next.roundDivider);
+        archivedVisible.current = next.archived;
+        setCurrentEvent(undefined);
+        setEventQueue([]);
+        setSnapshot(next);
+        setLastMessage(Date.now());
+        const url = new URL(window.location.href);
+        url.searchParams.set("view", "board");
+        url.searchParams.set("game", nextGameId);
+        window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+        gameIdRef.current = nextGameId;
+        setGameId(nextGameId);
+      } else if (message.type === "snapshot") {
         const next = normalizeSnapshot(message.snapshot);
+        if (archivedVisible.current && !next.archived) return;
         if (knownSnapshot.current && next.version < knownSnapshot.current.version) return;
         if (message.replacement !== true && next.phase !== "lobby" && knownSnapshot.current && next.version > knownSnapshot.current.version + 1) {
           channel.postMessage({ type: "request-snapshot", gameId });
@@ -220,6 +250,16 @@ export default function BoardApp() {
           setCurrentEvent(undefined);
           setEventQueue([]);
         }
+        if (dividerVisible.current !== Boolean(next.roundDivider)) {
+          setCurrentEvent(undefined);
+          setEventQueue([]);
+        }
+        dividerVisible.current = Boolean(next.roundDivider);
+        if (archivedVisible.current !== next.archived) {
+          setCurrentEvent(undefined);
+          setEventQueue([]);
+        }
+        archivedVisible.current = next.archived;
         const nextPromptKey = `${next.version}:${next.decisionPlayerId ?? ""}:${next.prompt}`;
         if (promptKey.current && promptKey.current !== nextPromptKey) {
           setCurrentEvent(undefined);
@@ -254,10 +294,10 @@ export default function BoardApp() {
   }, [gameId]);
 
   useEffect(() => {
-    if (currentEvent || !eventQueue.length) return;
+    if (currentEvent || !eventQueue.length || snapshot?.roundDivider || snapshot?.archived) return;
     setCurrentEvent(eventQueue[0]);
     setEventQueue((current) => current.slice(1));
-  }, [currentEvent, eventQueue]);
+  }, [currentEvent, eventQueue, snapshot?.roundDivider, snapshot?.archived]);
 
   useEffect(() => {
     if (!currentEvent) return;
@@ -278,7 +318,11 @@ export default function BoardApp() {
   const result = snapshot.revealed || snapshot.phase.toLowerCase().includes("finished");
   return (
     <div className={`room-board ${reducedMotion ? "reduce-motion" : ""}`}>
-      {snapshot.phase.toLowerCase() === "lobby" ? <BoardLobby snapshot={snapshot} /> : result ? <BoardResult snapshot={snapshot} /> : <BoardPlay snapshot={snapshot} event={currentEvent} />}
+      {result ? <BoardResult snapshot={snapshot} />
+        : snapshot.archived ? <ArchivedGame presentation />
+          : snapshot.roundDivider ? <RoundDivider round={snapshot.roundDivider.nextRound} message={snapshot.roundDivider.message} presentation />
+            : snapshot.phase.toLowerCase() === "lobby" ? <BoardLobby snapshot={snapshot} />
+              : <BoardPlay snapshot={snapshot} event={currentEvent} />}
       {!connected && <span className="connection-pill connection-pill--stale" role="status">Showing last known state</span>}
     </div>
   );

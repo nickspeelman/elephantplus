@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ApiError, apiRequest, clearCsrf, commandId, downloadJson } from "./api";
+import { CloseGameControl } from "./CloseGameControl";
 import {
   Busy,
   ConfirmForm,
@@ -28,10 +29,12 @@ import {
   type JsonRecord,
   type NormalizedSnapshot,
 } from "./model";
+import { ArchivedGame, RoundDivider } from "./RoundDivider";
 import { usePhotoData, useSnapshotWithPhotos, type PhotoData } from "./usePhotos";
 import "./host-layout.css";
 
 const LAST_GAME_KEY = "elephant-host-last-game";
+const previousGameKey = (gameId: string) => `elephant-host-previous-game-${gameId}`;
 
 function snapshotFrom(value: unknown): NormalizedSnapshot {
   return normalizeSnapshot(value);
@@ -305,7 +308,6 @@ function HostActionPanel({ snapshot, send, exportGame }: {
                 />
               </>
             )}
-            {allows("START_ROUND_2") && <button className="button button--primary" type="button" onClick={() => act("START_ROUND_2")} disabled={busy}>Start Round 2</button>}
           </div>
         ) : phase === "round3" && allows("DRAW_ROUND_3") ? (
           <button className="button button--primary button--large" type="button" onClick={() => act("DRAW_ROUND_3")} disabled={busy}>Draw next scheduled player</button>
@@ -343,12 +345,36 @@ function HostActionPanel({ snapshot, send, exportGame }: {
             )}
           </div>
         ) : phase.includes("finished") ? (
-          <button className="button button--primary button--large" type="button" onClick={exportGame}>Export game history</button>
+          <button className="button button--primary button--large" type="button" onClick={() => void exportGame()}>Export game history</button>
         ) : (
           <button className="button button--primary" type="button" onClick={() => act("START_OPENING")} disabled={busy}>Start Round 1</button>
         )}
       </div>
     </Panel>
+  );
+}
+
+function HostRoundDivider({ snapshot, send }: {
+  snapshot: NormalizedSnapshot;
+  send: (type: string) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const divider = snapshot.roundDivider;
+  if (!divider) return null;
+  const paused = snapshot.legalActions.includes("RESUME_GAME") && !snapshot.legalActions.includes(divider.hostAction);
+  const action = paused ? "RESUME_GAME" : divider.hostAction;
+
+  async function begin() {
+    setBusy(true);
+    try { await send(action); } catch { /* The console displays the server error. */ } finally { setBusy(false); }
+  }
+
+  return (
+    <RoundDivider round={divider.nextRound} message={divider.message}>
+      <button className="button button--primary button--large" type="button" onClick={begin} disabled={busy || !snapshot.legalActions.includes(action)}>
+        {paused ? "Resume active clock" : `Begin Round ${divider.nextRound}`}
+      </button>
+    </RoundDivider>
   );
 }
 
@@ -515,17 +541,28 @@ export default function HostApp() {
   const sourceRef = useRef<unknown>(undefined);
   const snapshotRef = useRef<NormalizedSnapshot | undefined>(undefined);
   const actionRef = useRef<{ key: string; id: string } | undefined>(undefined);
+  const replacementRef = useRef<{ gameId: string; id: string } | undefined>(undefined);
   const photoData = usePhotoData(snapshot, "host");
   const photoDataRef = useRef<PhotoData>({});
   const displaySnapshot = useSnapshotWithPhotos(snapshot, photoData);
   const gameId = snapshot?.id;
+  const previousGameId = gameId ? localStorage.getItem(previousGameKey(gameId)) : null;
+  const boardPhotoData = useMemo(() => {
+    const keys = new Set([
+      ...(snapshot?.players ?? []).map((player) => `player:${player.id}`),
+      ...(snapshot?.gifts ?? []).map((gift) => `gift:${gift.id}`),
+    ]);
+    return Object.fromEntries(Object.entries(photoData).filter(([key]) => keys.has(key)));
+  }, [snapshot, photoData]);
 
-  useEffect(() => { photoDataRef.current = photoData; }, [photoData]);
+  useEffect(() => { photoDataRef.current = boardPhotoData; }, [boardPhotoData]);
 
   const accept = useCallback((value: unknown) => {
     const next = snapshotFrom(value);
     const previous = snapshotRef.current;
-    if (previous?.id === next.id && (next.version < previous.version || next.poolRevision < previous.poolRevision)) return;
+    if (previous?.id === next.id && (
+      (previous.archived && !next.archived) || next.version < previous.version || next.poolRevision < previous.poolRevision
+    )) return;
     snapshotRef.current = next;
     setSource(value);
     sourceRef.current = value;
@@ -535,8 +572,10 @@ export default function HostApp() {
   }, []);
 
   const load = useCallback(async (id: string) => {
+    const requestedFrom = snapshotRef.current?.id;
+    if (requestedFrom && requestedFrom !== id) return;
     const response = await apiRequest(`/api/host/games/${encodeURIComponent(id)}/snapshot`, { role: "host" });
-    accept(response);
+    if (snapshotRef.current?.id === requestedFrom) accept(response);
   }, [accept]);
 
   useEffect(() => {
@@ -552,6 +591,7 @@ export default function HostApp() {
     const channel = new BroadcastChannel(`elephant-board-${gameId}`);
     channelRef.current = channel;
     channel.onmessage = (event: MessageEvent) => {
+      if (snapshotRef.current?.id !== gameId) return;
       const message = asRecord(event.data);
       if (message.type === "request-snapshot") {
         channel.postMessage({
@@ -578,18 +618,18 @@ export default function HostApp() {
       type: "snapshot",
       gameId,
       replacement: false,
-      snapshot: { ...asRecord(publicBoardFromResponse(source)), photoData },
+      snapshot: { ...asRecord(publicBoardFromResponse(source)), photoData: boardPhotoData },
     });
     const root = asRecord(source);
     const publicEvents = asArray(pick(root, "publicEvents", "events"));
     if (publicEvents.length) channelRef.current.postMessage({ type: "events", gameId, events: publicEvents });
-  }, [gameId, source, snapshot?.version, snapshot?.poolRevision, photoData]);
+  }, [gameId, source, snapshot?.version, snapshot?.poolRevision, boardPhotoData]);
 
   useEffect(() => {
-    if (!snapshot || snapshot.phase.toLowerCase() !== "lobby" || !snapshot.id) return;
+    if (!snapshot || snapshot.archived || snapshot.phase.toLowerCase() !== "lobby" || !snapshot.id) return;
     const timer = window.setInterval(() => load(snapshot.id).catch(() => undefined), 5_000);
     return () => window.clearInterval(timer);
-  }, [load, snapshot?.id, snapshot?.phase]);
+  }, [load, snapshot?.id, snapshot?.phase, snapshot?.archived]);
 
   async function send(type: string, payload: JsonRecord = {}) {
     if (!snapshot?.id) return;
@@ -604,13 +644,43 @@ export default function HostApp() {
         body: { commandId: attempt.id, expectedGameVersion: snapshot.version, type, payload },
       });
       if (actionRef.current === attempt) actionRef.current = undefined;
-      accept(response);
+      if (snapshotRef.current?.id === snapshot.id) accept(response);
     } catch (reason) {
       if (reason instanceof ApiError && reason.status < 500 && actionRef.current === attempt) actionRef.current = undefined;
-      if (reason instanceof ApiError && reason.status === 409) await load(snapshot.id).catch(() => undefined);
-      setError(reason instanceof Error ? reason.message : "The action could not be recorded.");
+      if (snapshotRef.current?.id === snapshot.id) {
+        if (reason instanceof ApiError && reason.status === 409) await load(snapshot.id).catch(() => undefined);
+        if (snapshotRef.current?.id === snapshot.id) setError(reason instanceof Error ? reason.message : "The action could not be recorded.");
+      }
       throw reason;
     }
+  }
+
+  async function closeAndOpenNewGame(confirmation: string) {
+    const currentGame = snapshotRef.current;
+    if (!currentGame?.id) throw new Error("Choose a game first.");
+    const currentGameId = currentGame.id;
+    if (replacementRef.current?.gameId !== currentGameId) replacementRef.current = { gameId: currentGameId, id: commandId() };
+    const path = currentGame.archived ? "/api/host/games" : `/api/host/games/${encodeURIComponent(currentGameId)}/close-and-new`;
+    const result = await apiRequest(path, {
+      method: "POST",
+      role: "host",
+      body: { commandId: replacementRef.current.id, confirmation },
+    });
+    const next = snapshotFrom(result);
+    if (!next.id || next.id === currentGameId || next.phase !== "lobby") throw new Error("The new lobby could not be confirmed. Try again.");
+    if (snapshotRef.current?.id !== currentGameId) return;
+
+    localStorage.setItem(previousGameKey(next.id), currentGameId);
+    channelRef.current?.postMessage({
+      type: "game-replaced",
+      gameId: currentGameId,
+      nextGameId: next.id,
+      snapshot: publicBoardFromResponse(result),
+    });
+    replacementRef.current = undefined;
+    actionRef.current = undefined;
+    setError("");
+    accept(result);
   }
 
   async function recovery(playerId: string): Promise<string> {
@@ -633,12 +703,13 @@ export default function HostApp() {
     return url.toString();
   }
 
-  async function exportGame() {
-    if (!snapshot?.id) return;
+  async function exportGame(id = snapshot?.id) {
+    if (!id) return;
     setError("");
     try {
-      const response = await apiRequest(`/api/host/games/${encodeURIComponent(snapshot.id)}/export`, { role: "host" });
-      downloadJson(`elephant-plus-${snapshot.code || snapshot.id}.json`, response);
+      const response = await apiRequest(`/api/host/games/${encodeURIComponent(id)}/export`, { role: "host" });
+      const code = text(asRecord(asRecord(response).game).code, id);
+      downloadJson(`elephant-plus-${code}.json`, response);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not export the game history.");
     }
@@ -650,6 +721,10 @@ export default function HostApp() {
       setAuthenticated(false);
       setSnapshot(undefined);
       setSource(undefined);
+      snapshotRef.current = undefined;
+      sourceRef.current = undefined;
+      actionRef.current = undefined;
+      replacementRef.current = undefined;
     }
   }
 
@@ -673,15 +748,24 @@ export default function HostApp() {
         actions={(
           <>
             {snapshot && <button className="button button--quiet" type="button" onClick={() => window.open(boardUrl, "elephant-room-board")}>Open room board</button>}
+            {snapshot && <CloseGameControl onConfirm={closeAndOpenNewGame} />}
             <button className="text-button" type="button" onClick={signOut}>Sign out</button>
           </>
         )}
       >
-        {displaySnapshot && <RoundHeading phase={displaySnapshot.phase} />}
+        {displaySnapshot && !displaySnapshot.roundDivider && !displaySnapshot.archived && <RoundHeading phase={displaySnapshot.phase} />}
         {error && <Notice tone="error">{error}</Notice>}
-        {!displaySnapshot ? <GameChooser onGame={accept} /> : displaySnapshot.phase.toLowerCase() === "lobby" ? (
-          <HostLobby snapshot={displaySnapshot} onCommand={send} onRecovery={recovery} />
-        ) : <HostGame snapshot={displaySnapshot} send={send} exportGame={exportGame} onRecovery={recovery} />}
+        {!displaySnapshot ? <GameChooser onGame={accept} /> : displaySnapshot.archived ? (
+          <>
+            <ArchivedGame />
+            <button className="button button--primary" type="button" onClick={() => void exportGame()}>Export game history</button>
+          </>
+        ) : displaySnapshot.roundDivider ? <HostRoundDivider snapshot={displaySnapshot} send={send} /> : displaySnapshot.phase.toLowerCase() === "lobby" ? (
+          <>
+            {previousGameId && <button className="text-button host-previous-game" type="button" onClick={() => void exportGame(previousGameId)}>Export previous game history</button>}
+            <HostLobby key={displaySnapshot.id} snapshot={displaySnapshot} onCommand={send} onRecovery={recovery} />
+          </>
+        ) : <HostGame key={displaySnapshot.id} snapshot={displaySnapshot} send={send} exportGame={exportGame} onRecovery={recovery} />}
       </Shell>
     </div>
   );

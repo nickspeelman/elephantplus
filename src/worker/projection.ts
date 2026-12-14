@@ -109,6 +109,14 @@ export function hostControls(state: GameState): Record<string, unknown> {
         holderName: holder?.kind === "player" ? state.players[holder.playerId]?.displayName : "Host",
       };
     });
+  } else if (
+    state.phase === "round2"
+    && state.round2
+    && state.round2.cursor >= state.round2.order.length
+    && !state.round2.turn
+  ) {
+    prompt = "Round 2 is complete. Begin Round 3 when the room is ready.";
+    legalActions = ["START_ROUND_3"];
   } else if (state.phase === "round3" && state.round3) {
     const turn = state.round3.turn;
     if (!turn) {

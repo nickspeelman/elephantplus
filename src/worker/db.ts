@@ -553,3 +553,170 @@ export async function insertNewGame(
   );
   await db.batch(statements);
 }
+
+export interface ArchiveAndCreateOptions {
+  archivedRow: GameRow;
+  state: GameState;
+  events: EngineEvent[];
+  commandId: string;
+  fingerprint: string;
+  actor: CommitActor;
+  response: unknown;
+  rngSeed: string;
+  config: unknown;
+  now: string;
+}
+
+/**
+ * Archives one game and creates its replacement in a single D1 transaction.
+ * The engine state and phase of the archived game are deliberately untouched:
+ * archiving is an operational terminal marker, not a fabricated settlement.
+ */
+export async function archiveAndCreateGame(
+  db: D1Database,
+  input: ArchiveAndCreateOptions,
+): Promise<boolean> {
+  const old = input.archivedRow;
+  const newGameId = input.state.gameId;
+  const statements: D1PreparedStatement[] = [
+    db.prepare(
+      `UPDATE games
+          SET archived_at = ?, replacement_game_id = ?, roster_frozen = 1,
+              pool_open = 0, ledger_sequence = ledger_sequence + 1,
+              last_command_id = ?, last_command_fingerprint = ?, updated_at = ?
+        WHERE id = ? AND archived_at IS NULL AND version = ? AND ledger_sequence = ?`,
+    ).bind(
+      input.now,
+      newGameId,
+      input.commandId,
+      input.fingerprint,
+      input.now,
+      old.id,
+      old.version,
+      old.ledger_sequence,
+    ),
+    db.prepare(
+      `UPDATE recovery_tokens SET revoked_at = ?
+        WHERE game_id = ? AND consumed_at IS NULL AND revoked_at IS NULL
+          AND EXISTS (SELECT 1 FROM games
+                       WHERE id = ? AND last_command_id = ?
+                         AND last_command_fingerprint = ? AND archived_at = ?)`,
+    ).bind(input.now, old.id, old.id, input.commandId, input.fingerprint, input.now),
+    db.prepare(
+      `INSERT INTO events
+       (id, game_id, sequence, timestamp, type, visibility, command_id, rules_version,
+        phase, cycle, scheduled_player_id, chain_id, decision_id, deciding_player_id,
+        entered_by, affected_player_id, affected_gift_id, causation_event_id, data_json,
+        principal_json, affected_player_ids_json, affected_gift_ids_json, private_player_id)
+       SELECT ?, id, ledger_sequence, ?, 'GAME_ARCHIVED', 'public', ?, rules_version,
+              phase, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL,
+              json_object('archivedAt', ?, 'reason', 'host-opened-new-game'),
+              json_object('role', 'host'), '[]', '[]', NULL
+         FROM games WHERE id = ? AND last_command_id = ?
+           AND last_command_fingerprint = ? AND archived_at = ?`,
+    ).bind(
+      `evt_${old.id}_${input.commandId}_1`,
+      input.now,
+      input.commandId,
+      input.actor.sessionId,
+      input.now,
+      old.id,
+      input.commandId,
+      input.fingerprint,
+      input.now,
+    ),
+    db.prepare(
+      `INSERT INTO games
+       (id, code, rules_version, config_json, state_json, phase, roster_frozen,
+        version, pool_revision, ledger_sequence, pool_open, reveal_public,
+        last_command_id, last_command_fingerprint, rng_seed, created_at, updated_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         FROM games WHERE id = ? AND last_command_id = ?
+           AND last_command_fingerprint = ? AND archived_at = ?
+           AND replacement_game_id = ?`,
+    ).bind(
+      newGameId,
+      input.state.code,
+      input.state.rulesVersion,
+      JSON.stringify(input.config),
+      JSON.stringify(input.state),
+      input.state.phase,
+      input.state.rosterFrozen ? 1 : 0,
+      input.state.version,
+      input.state.pool.revision,
+      input.events.length,
+      input.state.pool.status === "open" ? 1 : 0,
+      input.state.settlement?.revealed ? 1 : 0,
+      input.commandId,
+      input.fingerprint,
+      input.rngSeed,
+      input.now,
+      input.now,
+      old.id,
+      input.commandId,
+      input.fingerprint,
+      input.now,
+      newGameId,
+    ),
+  ];
+  input.events.forEach((event, index) => {
+    statements.push(
+      db.prepare(
+        `INSERT INTO events
+         (id, game_id, sequence, timestamp, type, visibility, command_id, rules_version,
+          phase, cycle, scheduled_player_id, chain_id, decision_id, deciding_player_id,
+          entered_by, affected_player_id, affected_gift_id, causation_event_id, data_json,
+          principal_json, affected_player_ids_json, affected_gift_ids_json, private_player_id)
+         SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           FROM games WHERE id = ? AND last_command_id = ? AND last_command_fingerprint = ?`,
+      ).bind(
+        `evt_${newGameId}_${input.commandId}_${index + 1}`,
+        index + 1,
+        event.at,
+        event.type,
+        event.visibility,
+        input.commandId,
+        input.state.rulesVersion,
+        event.phase,
+        event.cycle ?? null,
+        event.scheduledPlayerId ?? null,
+        event.chainId ?? null,
+        event.decisionId ?? null,
+        event.decidingPlayerId ?? null,
+        input.actor.sessionId,
+        event.affectedPlayerIds?.[0] ?? null,
+        event.affectedGiftIds?.[0] ?? null,
+        event.causationId ?? null,
+        JSON.stringify(event.data),
+        JSON.stringify(event.principal),
+        JSON.stringify(event.affectedPlayerIds ?? []),
+        JSON.stringify(event.affectedGiftIds ?? []),
+        event.privatePlayerId ?? null,
+        newGameId,
+        input.commandId,
+        input.fingerprint,
+      ),
+    );
+  });
+  statements.push(
+    db.prepare(
+      `INSERT INTO command_results
+       (game_id, command_id, request_fingerprint, actor_role, actor_id, main_version,
+        pool_revision, http_status, result_json, created_at)
+       SELECT id, ?, ?, 'host', NULL, version, pool_revision, 201, ?, ?
+         FROM games WHERE id = ? AND last_command_id = ?
+           AND last_command_fingerprint = ? AND archived_at = ?`,
+    ).bind(
+      input.commandId,
+      input.fingerprint,
+      JSON.stringify(input.response),
+      input.now,
+      old.id,
+      input.commandId,
+      input.fingerprint,
+      input.now,
+    ),
+  );
+  const results = await db.batch(statements);
+  return Number(results[0]?.meta.changes ?? 0) === 1;
+}

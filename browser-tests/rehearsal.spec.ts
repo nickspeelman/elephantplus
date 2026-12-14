@@ -32,6 +32,7 @@ async function saveCrop(page: Page) {
 }
 
 test("complete game from host, phone and reconnected room windows", async ({ page: host, browser }) => {
+  test.setTimeout(180_000);
   const errors: string[] = [];
   const monitor = (page: Page) => page.on("pageerror", (error) => errors.push(error.message));
   monitor(host);
@@ -184,7 +185,16 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
       expect(await saveCrop(openerPhone)).toMatchObject({ width: 256, height: 256 });
     }
   }
-  let state = await answer(host, "Start Round 2");
+  await expect(host.locator(".round-divider").getByRole("heading", { name: "Round 2" })).toBeVisible();
+  await expect(room.locator(".round-divider").getByRole("heading", { name: "Round 2" })).toBeVisible();
+  await phone.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(phone.locator(".round-divider").getByRole("heading", { name: "Round 2" })).toBeVisible();
+  await expect(phone.getByRole("button", { name: "Begin Round 2" })).toHaveCount(0);
+  await expect(phone.getByRole("tab", { name: "Gifts" })).toHaveCount(0);
+  await host.reload();
+  await expect(host.getByRole("button", { name: "Begin Round 2" })).toBeVisible();
+  await expect(host.getByRole("button", { name: "Close and open new game", exact: true })).toBeVisible();
+  let state = await answer(host, "Begin Round 2");
   await expect(host.getByRole("heading", { name: "Round 2", exact: true })).toBeVisible();
   await expect(room.getByText("Round 2", { exact: true })).toBeVisible();
   const beforeSwap = state.publicBoard.gifts.find((gift: { name: string }) => gift.name === "Lamp");
@@ -237,7 +247,19 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   await expect(shieldedRow.getByRole("img", { name: "Shielded" })).toBeVisible();
   await shieldedRow.scrollIntoViewIfNeeded();
   await expect(phone.getByRole("heading", { name: "Round 2", exact: true })).toBeInViewport();
-  while (state.snapshot.game.phase === "round2") state = await answer(host, "Pass");
+  while (!state.publicBoard.roundDivider && state.snapshot.game.phase === "round2") state = await answer(host, "Pass");
+
+  await expect(host.locator(".round-divider").getByRole("heading", { name: "Round 3" })).toBeVisible();
+  await expect(room.locator(".round-divider").getByRole("heading", { name: "Round 3" })).toBeVisible();
+  await phone.reload();
+  await expect(phone.locator(".round-divider").getByRole("heading", { name: "Round 3" })).toBeVisible();
+  await expectPageFitsPhone(phone);
+  await expect(phone.getByRole("tab", { name: /^Pool/ })).toHaveCount(0);
+  await expect(host.getByRole("button", { name: "Draw next scheduled player" })).toHaveCount(0);
+  await room.reload();
+  await expect(room.locator(".round-divider").getByRole("heading", { name: "Round 3" })).toBeVisible();
+  state = await answer(host, "Begin Round 3");
+  expect(state.snapshot.game.phase).toBe("round3");
 
   state = await answer(host, "Draw next scheduled player");
   await expect(room.getByText("Round 3", { exact: true })).toBeVisible();
@@ -354,6 +376,43 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   const replay = verifyExportLedger(history);
   expect(replay.projection.settlement?.poolWinnerId).toBe(state.snapshot.settlement.poolWinnerId);
   expect(replay.projection.settlement?.prizeGiftId).toBe(state.snapshot.settlement.prizeGiftId);
+
+  const closeGame = host.getByRole("button", { name: "Close and open new game", exact: true });
+  await closeGame.click();
+  const confirmationDialog = host.getByRole("dialog", { name: "Close and open new game?" });
+  const confirmation = confirmationDialog.getByLabel(/Type.*New Game.*to proceed/);
+  const openNewLobby = confirmationDialog.getByRole("button", { name: "Close game and open new lobby" });
+  await confirmation.fill("new game");
+  await expect(openNewLobby).toBeDisabled();
+  await confirmationDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(host.getByRole("button", { name: "Export game history" })).toBeVisible();
+  await closeGame.click();
+  await expect(confirmation).toHaveValue("");
+  await confirmation.fill("New Game");
+  const [replacement] = await Promise.all([
+    host.waitForResponse((response) => response.url().endsWith("/close-and-new") && response.request().method() === "POST"),
+    openNewLobby.click(),
+  ]);
+  expect(replacement.ok(), await replacement.text()).toBe(true);
+  const next = await replacement.json();
+  expect(next.snapshot.game).toMatchObject({ phase: "lobby" });
+  expect(next.snapshot.game.id).not.toBe(state.snapshot.game.id);
+  await expect(host.getByRole("heading", { name: "Lobby", exact: true })).toBeVisible();
+  const [previousExport] = await Promise.all([
+    host.waitForResponse((response) => response.url().endsWith(`/games/${state.snapshot.game.id}/export`)),
+    host.getByRole("button", { name: "Export previous game history" }).click(),
+  ]);
+  expect(previousExport.ok(), await previousExport.text()).toBe(true);
+  expect((await previousExport.json()).game.archivedAt).toEqual(expect.any(String));
+  await expect(closeGame).toBeVisible();
+  await expect(room).toHaveURL(new RegExp(`game=${next.snapshot.game.id}$`));
+  await expect(room.getByRole("img", { name: /QR/i })).toBeVisible();
+  await room.reload();
+  await expect(room.getByRole("img", { name: /QR/i })).toBeVisible();
+  await phone.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(phone.getByText("This game has been closed by the host.", { exact: true })).toBeVisible();
+  await expect(phone.getByRole("heading", { name: "Game over", exact: true })).toBeVisible();
+  await expect(phone.getByRole("button", { name: "Give feedback" })).toHaveCount(0);
   expect(roomRequests).toEqual([]);
   expect(errors).toEqual([]);
   await Promise.all(phones.map((page) => page.close()));

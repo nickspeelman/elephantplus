@@ -17,7 +17,7 @@ import {
   poolFavoritePlayerIds,
   replayEvents,
 } from "../src/engine";
-import { playerSnapshot } from "../src/worker/projection";
+import { hostControls, playerSnapshot } from "../src/worker/projection";
 
 interface Fixture {
   state: GameState;
@@ -80,7 +80,8 @@ function fixtureInRound2(playerCount = 3): Fixture {
 
 function fixtureInRound3(playerCount = 3): Fixture {
   const fixture = fixtureInRound2(playerCount);
-  while (fixture.state.phase === "round2") fixture.command("ROUND_2_PASS");
+  while (fixture.state.phase === "round2" && fixture.state.round2?.turn) fixture.command("ROUND_2_PASS");
+  fixture.command("START_ROUND_3");
   return fixture;
 }
 
@@ -96,6 +97,99 @@ describe("ELEPHANT+ engine full flow", () => {
     expect(() => joinPlayer(state, { commandId: "case-folded-name", displayName: "STRASSE", pronouns: "they/them" }, context)).toThrowError(/already/);
     state = applyGameCommand(state, { type: "START_OPENING", commandId: "start", expectedVersion: state.version }, context).state;
     expect(() => joinPlayer(state, { commandId: "late", displayName: "Lee", pronouns: "he/him" }, context)).toThrowError(/frozen/);
+  });
+
+  it("derives a public Round 1 divider until the host starts Round 2", () => {
+    const context: EngineContext = {
+      clock: new TestClock("2026-12-10T18:00:00.000Z"),
+      random: new SequenceRandom([], 0.5),
+      ids: new SequenceIds(),
+    };
+    let state = createGame({ gameId: "divider-game", code: "DIVIDE", commandId: "create" }, context).state;
+    state = joinPlayer(state, { commandId: "join", displayName: "Maya", pronouns: "she/her" }, context).state;
+    const run = (command: { type: GameCommand["type"]; commandId: string; [key: string]: unknown }): void => {
+      state = applyGameCommand(state, { ...command, expectedVersion: state.version } as GameCommand, context).state;
+    };
+    run({ type: "START_OPENING", commandId: "opening" });
+    run({ type: "CALL_OPENING", commandId: "call" });
+    const giftId = Object.values(state.gifts).find(gift => gift.kind === "ordinary")!.id;
+    run({ type: "CONFIRM_OPENING", commandId: "confirm", giftId, revealedName: "Lamp" });
+
+    expect(getPublicProjection(state).roundDivider).toEqual({
+      completedRound: 1,
+      nextRound: 2,
+      title: "Round 1 complete",
+      message: "All gifts are open. The host will begin Round 2 when the room is ready.",
+      hostAction: "START_ROUND_2",
+    });
+    expect(getHostProjection(state).hostPrompt).toMatchObject({ kind: "round-divider", hostAction: "START_ROUND_2" });
+    expect(hostControls(state)).toMatchObject({ legalActions: ["START_ROUND_2", "PAUSE_GAME"] });
+
+    run({ type: "START_ROUND_2", commandId: "round-2" });
+    expect(getPublicProjection(state).roundDivider).not.toMatchObject({ hostAction: "START_ROUND_2" });
+  });
+
+  it("holds at the Round 2 divider and starts every Round 3 clock only on the host command", () => {
+    const f = fixtureInRound2(3);
+    while (f.state.round2?.turn) f.command("ROUND_2_PASS");
+
+    expect(f.state.phase).toBe("round2");
+    expect(f.state.round2?.completedAt).toBeDefined();
+    expect(f.state.round2?.shieldGiftId).toBeUndefined();
+    expect(f.state.round3).toBeUndefined();
+    expect(f.state.pool.status).toBe("closed");
+    expect(f.state.pool.openedAt).toBeUndefined();
+    expect(f.events.some(event => event.type === "SHIELD_CLEARED")).toBe(true);
+    expect(f.events.some(event => event.type === "ROUND_2_COMPLETED")).toBe(true);
+    expect(getPublicProjection(f.state).roundDivider).toMatchObject({
+      completedRound: 2,
+      nextRound: 3,
+      hostAction: "START_ROUND_3",
+    });
+    expect(getHostProjection(f.state).hostPrompt).toMatchObject({ kind: "round-divider", hostAction: "START_ROUND_3" });
+    expect(hostControls(f.state)).toMatchObject({ legalActions: ["START_ROUND_3", "PAUSE_GAME"] });
+    expect(() => f.command("DRAW_ROUND_3")).toThrowError(/Round 3 is not active/);
+    expect(() => applyPoolCommand(f.state, {
+      type: "SET_POOL_PICK",
+      commandId: "too-early",
+      expectedPoolRevision: f.state.pool.revision,
+      playerId: f.playerIds[0]!,
+      slotId: "not-created-yet",
+      targetPlayerId: f.playerIds[1]!,
+    }, f.context)).toThrowError(/closed/);
+
+    f.command("PAUSE_GAME");
+    expect(hostControls(f.state)).toMatchObject({ legalActions: ["RESUME_GAME"] });
+    expect(() => f.command("START_ROUND_3")).toThrowError(/Resume the game/);
+    f.clock.advance(30_000);
+    f.command("RESUME_GAME");
+    f.clock.advance(60_000);
+    const startedAt = f.clock.now();
+    const completedAt = f.state.round2!.completedAt;
+    const eventCursor = f.events.length;
+    f.command("START_ROUND_3");
+
+    expect(f.state.phase).toBe("round3");
+    expect(f.state.phaseStartedAt).toBe(startedAt);
+    expect(f.state.round3?.startedAt).toBe(startedAt);
+    expect(f.state.pool).toMatchObject({ status: "open", openedAt: startedAt });
+    expect(f.state.round2?.completedAt).toBe(completedAt);
+    expect(f.events.slice(eventCursor).some(event => event.type === "ROUND_2_COMPLETED")).toBe(false);
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+
+    // The new completion event is additive: historical exports without it
+    // still reconstruct the same holdings, counters, pool, and settlement.
+    expect(replayEvents(f.events.filter(event => event.type !== "ROUND_2_COMPLETED")))
+      .toEqual(buildReplayProjection(f.state));
+  });
+
+  it("accepts persisted Round 3 state from before the divider timestamp existed", () => {
+    const f = fixtureInRound3(3);
+    delete f.state.round2!.completedAt;
+    expect(getPublicProjection(f.state).roundDivider).toBeUndefined();
+    f.context.random = new SequenceRandom([0], 0.5);
+    expect(() => f.command("DRAW_ROUND_3")).not.toThrow();
+    expect(f.state.round3?.turn).toBeDefined();
   });
 
   it("keeps scheduled turns separate from a Round 2 chain and counts opportunities once", () => {
@@ -141,10 +235,10 @@ describe("ELEPHANT+ engine full flow", () => {
     f.command("ROUND_2_PASS");
     expect(f.state.round2!.shieldGiftId).toBe(scheduledGiftId);
     // Responding in the first chain did not consume the defender's scheduled slot.
-    while (f.state.phase === "round2" && f.state.round2!.turn!.scheduledPlayerId !== defenderId) {
+    while (f.state.phase === "round2" && f.state.round2?.turn && f.state.round2.turn.scheduledPlayerId !== defenderId) {
       f.command("ROUND_2_PASS");
     }
-    if (f.state.phase === "round2") expect(f.state.players[defenderId]!.tokens).toBe(2);
+    if (f.state.round2?.turn) expect(f.state.players[defenderId]!.tokens).toBe(2);
   });
 
   it("resumes a defensive offer without rerolling, invalidates only picks on a defensive lock, and preserves initiative", () => {

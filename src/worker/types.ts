@@ -39,6 +39,8 @@ export interface GameRow {
   ledger_sequence: number;
   pool_open: number;
   reveal_public: number;
+  archived_at: string | null;
+  replacement_game_id: string | null;
   last_command_id: string | null;
   last_command_fingerprint: string | null;
   rng_seed: string;

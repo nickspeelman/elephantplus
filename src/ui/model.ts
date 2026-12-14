@@ -48,12 +48,23 @@ export interface PoolSlotView {
   priority?: number;
 }
 
+export interface RoundDividerView {
+  completedRound: 1 | 2;
+  nextRound: 2 | 3;
+  title: string;
+  message: string;
+  hostAction: "START_ROUND_2" | "START_ROUND_3";
+}
+
 export interface NormalizedSnapshot {
   raw: JsonRecord;
   game: JsonRecord;
   id: string;
   code: string;
   phase: string;
+  archived: boolean;
+  archivedAt?: string;
+  roundDivider?: RoundDividerView;
   version: number;
   eventCursor: number;
   poolRevision: number;
@@ -219,6 +230,22 @@ function unwrap(raw: unknown): JsonRecord {
   return Object.keys(nested).length ? nested : first;
 }
 
+function normalizeRoundDivider(value: unknown): RoundDividerView | undefined {
+  const divider = asRecord(value);
+  const completedRound = numeric(pick(divider, "completedRound"));
+  const nextRound = numeric(pick(divider, "nextRound"));
+  const hostAction = text(pick(divider, "hostAction"));
+  if ((completedRound !== 1 && completedRound !== 2) || (nextRound !== 2 && nextRound !== 3)) return undefined;
+  if (hostAction !== "START_ROUND_2" && hostAction !== "START_ROUND_3") return undefined;
+  return {
+    completedRound,
+    nextRound,
+    title: text(pick(divider, "title"), `Round ${completedRound} complete`),
+    message: text(pick(divider, "message"), `The host will begin Round ${nextRound} when the room is ready.`),
+    hostAction,
+  };
+}
+
 export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
   const raw = unwrap(rawValue);
   const game = asRecord(pick(raw, "game", "session"));
@@ -230,6 +257,9 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
   const round2 = asRecord(pick(state, "round2"));
   const round3 = asRecord(pick(state, "round3"));
   const phaseHint = text(pick(game, "phase")) || text(pick(state, "phase")) || text(pick(raw, "phase"), "lobby");
+  const archived = bool(pick(state, "archived"), bool(pick(game, "archived"), bool(pick(raw, "archived"))));
+  const archivedAt = text(pick(state, "archivedAt")) || text(pick(game, "archivedAt")) || text(pick(raw, "archivedAt")) || undefined;
+  const roundDivider = normalizeRoundDivider(pick(state, "roundDivider") ?? pick(raw, "roundDivider"));
   const initiative = (() => {
     const direct = asRecord(pick(state, "initiative", "orderState"));
     if (Object.keys(direct).length) return direct;
@@ -361,6 +391,9 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
     id: text(pick(game, "id", "gameId")) || text(pick(state, "gameId", "id")) || text(pick(raw, "gameId", "id")),
     code: text(pick(game, "code", "joinCode")) || text(pick(state, "gameCode", "code", "joinCode")) || text(pick(raw, "gameCode", "code")),
     phase,
+    archived,
+    archivedAt,
+    roundDivider,
     version: numeric(pick(game, "version", "gameVersion"), numeric(pick(state, "gameVersion", "version"), numeric(pick(raw, "gameVersion", "version")))),
     eventCursor: numeric(pick(state, "eventCursor", "ledgerSequence"), numeric(pick(raw, "eventCursor", "ledgerSequence"))),
     poolRevision: numeric(pick(game, "poolRevision"), numeric(pick(pool, "revision", "version"), numeric(pick(state, "poolRevision")))),

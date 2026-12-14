@@ -200,6 +200,7 @@ export async function buildGameExport(db: D1Database, gameId: string): Promise<R
       rulesVersion: state.rulesVersion,
       schemaVersion: state.schemaVersion,
       phase: state.phase,
+      archivedAt: row.archived_at ?? undefined,
       createdAt: state.createdAt,
       finalMainVersion: row.version,
       finalPoolRevision: row.pool_revision,

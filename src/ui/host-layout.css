@@ -6,6 +6,26 @@
   margin-bottom: 0.75rem;
 }
 
+.host-view .header-actions { flex-wrap: wrap; }
+.header-actions > .close-game-control { margin-left: 0.1rem; }
+
+.close-game-dialog {
+  width: min(calc(100% - 2rem), 29rem);
+  max-height: calc(100% - 2rem);
+  padding: 1.2rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+
+.close-game-dialog::backdrop { background: rgba(8, 6, 16, 0.78); }
+.close-game-dialog h2 { margin-bottom: 0.6rem; font-size: 1.3rem; }
+.close-game-dialog p { color: var(--muted); line-height: 1.5; }
+.close-game-dialog__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.55rem; }
+.host-previous-game { margin: 0.35rem 0 0.8rem; }
+
 .host-view .lobby-layout,
 .host-workspace {
   display: grid;

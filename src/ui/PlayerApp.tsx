@@ -32,6 +32,7 @@ import {
   type NormalizedSnapshot,
 } from "./model";
 import { InfoButton } from "./InfoButton";
+import { ArchivedGame, RoundDivider } from "./RoundDivider";
 import { usePhotoData, useSnapshotWithPhotos } from "./usePhotos";
 import "./player-layout.css";
 
@@ -527,6 +528,10 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
     window.requestAnimationFrame(() => document.getElementById(`player-tab-${next}`)?.focus());
   }
 
+  if (snapshot.roundDivider && !snapshot.archived && !gameOver) {
+    return <RoundDivider round={snapshot.roundDivider.nextRound} message={snapshot.roundDivider.message} />;
+  }
+
   return (
     <div className="player-game">
       {!gameOver && <OwnStatus snapshot={snapshot} />}
@@ -605,7 +610,12 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
                 <header className="game-over-hero" aria-live="polite">
                   <p className="eyebrow">Final gifts are in</p>
                   <h2 id="game-over-heading">Game over</h2>
-                  <p>See your result, then tell the host how the exchange went. Feedback is optional and private from other players.</p>
+                  {snapshot.archived ? (
+                    <>
+                      <p>This game has been closed by the host.</p>
+                      <p>Final results remain available here.</p>
+                    </>
+                  ) : <p>See your result, then tell the host how the exchange went. Feedback is optional and private from other players.</p>}
                   <div className="game-over-hero__summary">
                     <span>Your final gift</span>
                     <strong>{ownFinalGift}</strong>
@@ -616,7 +626,7 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
                     <button className="text-button" type="button" onClick={() => chooseSection("players")}>View players</button>
                   </div>
                 </header>
-                <Feedback snapshot={snapshot} onSaved={onSaved} />
+                {!snapshot.archived && <Feedback snapshot={snapshot} onSaved={onSaved} />}
                 <Panel title="Final result">
                   <div className="result-card">
                     <strong>{ownFinalGift}</strong>
@@ -658,14 +668,21 @@ export default function PlayerApp() {
   const [lastChecked, setLastChecked] = useState<number>();
   const [error, setError] = useState("");
   const requestRef = useRef<Promise<void> | undefined>(undefined);
+  const blockingViewRef = useRef(false);
   const photoData = usePhotoData(snapshot, "player");
   const displaySnapshot = useSnapshotWithPhotos(snapshot, photoData);
+  const blockingView = Boolean(displaySnapshot?.roundDivider || displaySnapshot?.archived);
+
+  useEffect(() => {
+    if (blockingView && !blockingViewRef.current) window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+    blockingViewRef.current = blockingView;
+  }, [blockingView]);
 
   const accept = useCallback((response: unknown, fallbackCode?: string) => {
     const next = normalizeSnapshot(response);
     if (!next.code && fallbackCode) next.code = fallbackCode;
     setSnapshot((previous) => previous?.id === next.id && (
-      next.version < previous.version || next.poolRevision < previous.poolRevision
+      (previous.archived && !next.archived) || next.version < previous.version || next.poolRevision < previous.poolRevision
     ) ? previous : next);
     setGameCode(next.code || fallbackCode || "");
     setLastChecked(Date.now());
@@ -707,14 +724,17 @@ export default function PlayerApp() {
 
   if (loading) return <Shell eyebrow="Player phone"><Busy label="Finding your seat…" /></Shell>;
   const phase = displaySnapshot?.phase.toLowerCase();
+  const shellPhase = !blockingView && phase && ["opening", "round2", "round3"].includes(phase) ? phase : undefined;
   return (
     <Shell
       eyebrow="Player phone"
-      phase={phase && ["opening", "round2", "round3"].includes(phase) ? phase : undefined}
+      phase={shellPhase}
       actions={snapshot ? <RefreshStatus lastChecked={lastChecked} onRefresh={() => void refresh()} refreshing={refreshing} /> : undefined}
     >
       {error && <Notice tone="error">{error} <button className="text-button" type="button" onClick={() => void refresh()}>Try again</button></Notice>}
-      {!displaySnapshot ? <JoinCard initialCode={gameCode} onJoined={joined} recoveryToken={recoveryToken} /> : displaySnapshot.phase.toLowerCase() === "lobby" ? (
+      {!displaySnapshot ? <JoinCard initialCode={gameCode} onJoined={joined} recoveryToken={recoveryToken} /> : displaySnapshot.archived && !playerFeedbackOpen(displaySnapshot) ? (
+        <ArchivedGame />
+      ) : displaySnapshot.phase.toLowerCase() === "lobby" ? (
         <PlayerLobby snapshot={displaySnapshot} onRefresh={refresh} />
       ) : <PlayerGame snapshot={displaySnapshot} onRefresh={refresh} onSaved={(value) => accept(value, gameCode)} />}
     </Shell>

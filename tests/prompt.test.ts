@@ -27,6 +27,17 @@ it("calls on Lee for the committed Lamp defense, and resumes it after a reload",
   }
   run("START_ROUND_2");
   for (let remaining = 3; String(state.phase) === "round2" && remaining > 0; remaining -= 1) run("ROUND_2_PASS");
+  const divider = hostSnapshot(state, now, { joinUrl: "https://rehearsal.example.org", recentEvents: [], photoRevisions: [] });
+  expect(divider).toMatchObject({
+    host: {
+      prompt: "Round 2 is complete. Begin Round 3 when the room is ready.",
+      legalActions: ["START_ROUND_3", "PAUSE_GAME"],
+    },
+    publicBoard: {
+      roundDivider: { completedRound: 2, nextRound: 3, hostAction: "START_ROUND_3" },
+    },
+  });
+  run("START_ROUND_3");
   context.random = new SequenceRandom([0, 0, 0.5], 0.5);
   run("DRAW_ROUND_3");
   expect(state.round3?.scheduledPlayerId).toBe(maya);

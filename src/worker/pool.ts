@@ -55,6 +55,11 @@ export async function savePoolPick(
   db: D1Database,
   input: PoolEditInput,
 ): Promise<Record<string, unknown>> {
+  if (input.row.archived_at) {
+    throw new HttpError(409, "This game was closed by the host.", "game_archived", {
+      archivedAt: input.row.archived_at,
+    });
+  }
   if (!Number.isSafeInteger(input.slotIndex) || input.slotIndex < 0 || input.slotIndex >= input.player.pool_slot_count) {
     throw new HttpError(422, "That pool slot does not exist.", "invalid_pool_slot");
   }
@@ -138,7 +143,7 @@ export async function savePoolPick(
       `UPDATE games SET pool_revision = pool_revision + 1,
               ledger_sequence = ledger_sequence + 1,
               last_command_id = ?, last_command_fingerprint = ?, updated_at = ?
-        WHERE id = ? AND pool_open = 1 ${targetPredicate}
+        WHERE id = ? AND archived_at IS NULL AND pool_open = 1 ${targetPredicate}
           AND NOT EXISTS (SELECT 1 FROM command_results receipt
                            WHERE receipt.game_id = games.id AND receipt.command_id = ?)`,
     )
@@ -257,9 +262,14 @@ export async function savePoolPick(
         }
         return JSON.parse(duplicate.result_json) as Record<string, unknown>;
       }
-      const latest = await db.prepare("SELECT pool_open FROM games WHERE id = ?")
+      const latest = await db.prepare("SELECT pool_open, archived_at FROM games WHERE id = ?")
         .bind(input.row.id)
-        .first<{ pool_open: number }>();
+        .first<{ pool_open: number; archived_at: string | null }>();
+      if (latest?.archived_at) {
+        throw new HttpError(409, "This game was closed by the host.", "game_archived", {
+          archivedAt: latest.archived_at,
+        });
+      }
       if (!latest?.pool_open) throw new HttpError(409, "The zonk pool is closed.", "pool_closed");
       throw new HttpError(409, "The pool changed while you were saving. Refresh and try again.", "pool_conflict");
     }
