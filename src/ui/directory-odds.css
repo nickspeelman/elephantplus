@@ -1,0 +1,134 @@
+.directory-odds {
+  display: grid;
+  min-width: 0;
+  gap: 0.28rem;
+}
+
+.directory-odds__line {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  color: var(--ink);
+  font-size: 0.8rem;
+  font-weight: 720;
+  line-height: 1.35;
+}
+
+.directory-odds__metric {
+  white-space: nowrap;
+}
+
+.directory-odds__metric b {
+  color: var(--pink-bright);
+  font-size: 1rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 900;
+}
+
+.directory-odds__separator {
+  color: rgb(255 255 255 / 0.34);
+  font-weight: 500;
+}
+
+.directory-odds__outcome {
+  color: var(--orange);
+  font-size: 0.79rem;
+  line-height: 1.35;
+}
+
+.directory-odds__status {
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.directory-odds-guide {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.45rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.gift-row__odds.directory-odds {
+  grid-column: 1 / -1;
+  gap: 0.35rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid rgb(255 255 255 / 0.07);
+  color: var(--ink);
+}
+
+.gift-row__state {
+  grid-template-columns: auto auto;
+  align-items: center;
+  justify-content: end;
+}
+
+.gift-row__state .gift-state-detail {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.status-chip--available {
+  border-color: rgb(86 224 178 / 0.42);
+  background: rgb(86 224 178 / 0.08);
+  color: var(--mint);
+}
+
+.status-chip--unavailable {
+  border-color: rgb(255 120 111 / 0.42);
+  background: rgb(255 120 111 / 0.08);
+  color: #ffc1bc;
+}
+
+.gift-shield {
+  display: inline-grid;
+  width: 1.55rem;
+  height: 1.55rem;
+  place-items: center;
+  border: 1px solid rgb(117 186 255 / 0.4);
+  border-radius: 50%;
+  background: rgb(117 186 255 / 0.1);
+  font-size: 0.82rem;
+  line-height: 1;
+}
+
+.player-row__draw.directory-odds {
+  grid-column: span 2;
+  align-content: center;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid rgb(255 255 255 / 0.08);
+  border-radius: 0.65rem;
+  background: rgb(255 255 255 / 0.025);
+}
+
+.player-row.is-you .player-row__draw.directory-odds {
+  border-color: rgb(117 186 255 / 0.3);
+  background: rgb(117 186 255 / 0.055);
+}
+
+.gift-row--button .directory-odds {
+  pointer-events: none;
+}
+
+@media (max-width: 760px) {
+  .gift-row__state {
+    justify-content: start;
+  }
+
+  .directory-odds__line {
+    gap-inline: 0.38rem;
+  }
+
+  .directory-odds__metric b {
+    font-size: 0.94rem;
+  }
+
+  .player-row__draw.directory-odds {
+    grid-column: 1 / -1;
+  }
+}

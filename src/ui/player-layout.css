@@ -3,8 +3,9 @@
   gap: 0.75rem;
 }
 
+
 .player-game .own-status {
-  grid-template-columns: minmax(11rem, 1.25fr) minmax(13rem, 1.35fr) minmax(8rem, 0.8fr) auto auto;
+  grid-template-columns: minmax(11rem, 1.25fr) minmax(12rem, 1.2fr) minmax(8rem, 0.8fr) auto;
   gap: 0.65rem 1rem;
   padding: 0.8rem 0.9rem;
 }
@@ -34,15 +35,15 @@
 }
 
 .player-game .own-status__turn > strong { font-size: 0.95rem; overflow-wrap: anywhere; }
-.player-game .own-status__turn > span { margin-top: 0.2rem; color: var(--muted); font-size: 0.72rem; line-height: 1.3; }
+.player-game .own-status__label { display: flex; align-items: center; gap: 0.35rem; }
+.player-game .own-status__label .eyebrow { margin: 0; }
 .player-game .own-status__tokens { align-content: center; }
 .player-game .own-status__tokens .swap-tokens { justify-items: start; }
-.player-game .own-status__phase { justify-self: end; }
 
 .player-tabs {
   position: sticky;
   z-index: 8;
-  top: 5rem;
+  top: calc(var(--toolbar-height) + 0.2rem);
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(4.2rem, 1fr));
   width: 100%;
@@ -93,6 +94,7 @@
 }
 
 .player-directory__tools .search-box { min-width: 0; }
+.player-directory__quiet-status { margin: 0 0 0.5rem; color: var(--muted); font-size: 0.78rem; }
 
 .player-directory__scroll {
   max-height: min(58vh, 38rem);
@@ -153,12 +155,11 @@
 .player-tab-panel--results { display: grid; gap: 0.75rem; }
 
 @media (max-width: 980px) {
-  .player-game .own-status { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+  .player-game .own-status { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .player-game .own-status__now { grid-column: 1; grid-row: 1; }
   .player-game .own-status__turn { grid-column: 2; grid-row: 1; }
   .player-game .own-status__gift { grid-column: 1; grid-row: 2; }
   .player-game .own-status__tokens { grid-column: 2; grid-row: 2; }
-  .player-game .own-status__phase { grid-column: 3; grid-row: 1 / 3; align-self: center; }
 }
 
 @media (max-width: 480px) {
@@ -168,10 +169,8 @@
   .player-game .own-status__turn { grid-column: 1 / -1; grid-row: auto; padding: 0.5rem 0 0; border-top: 1px solid var(--line); border-left: 0; }
   .player-game .own-status__gift { grid-column: 1; grid-row: auto; }
   .player-game .own-status__tokens { grid-column: 2; grid-row: auto; }
-  .player-game .own-status__phase { grid-column: 1 / -1; grid-row: auto; justify-self: start; }
-  .player-game .own-status__phase .phase-badge { padding: 0.2rem 0.45rem; font-size: 0.68rem; }
   .player-game .own-status__now .person--prominent strong { font-size: 1.1rem; }
-  .player-tabs { top: 5.45rem; margin: 0; padding: 0.22rem; }
+  .player-tabs { top: calc(var(--toolbar-height) + 0.2rem); margin: 0; padding: 0.22rem; }
   .player-tabs button { min-width: 4.2rem; min-height: 2.35rem; padding: 0.4rem 0.58rem; font-size: 0.82rem; }
   .player-directory { padding: 0.7rem; }
   .player-directory .panel__header { display: flex; flex-direction: row; align-items: baseline; margin-bottom: 0.5rem; }

@@ -43,6 +43,10 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
     });
   });
   await host.goto("/?view=host");
+  await expect(host.getByRole("img", { name: /ELEPHANT\+.*Host console/ })).toHaveJSProperty("naturalWidth", 96);
+  const favicon = await host.request.get("/favicon.ico");
+  expect(favicon.ok()).toBe(true);
+  expect((await favicon.body()).subarray(0, 4)).toEqual(Buffer.from([0, 0, 1, 0]));
   await host.getByLabel("Host password").fill(process.env.ELEPHANT_SMOKE_PASSWORD ?? "rehearsal");
   await host.getByRole("button", { name: "Sign in", exact: true }).click();
 
@@ -160,10 +164,11 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   await expect(room.locator('[aria-label="Maya photo"] img')).toHaveCount(0);
   await answer(host, "Freeze roster & start Round 1");
   await expect(room.getByRole("img", { name: /QR/i })).toHaveCount(0);
+  await expect(room.getByText("Round 1", { exact: true })).toBeVisible();
 
   for (const name of ["Lamp", "Puzzle", "Blanket"]) {
     const called = await answer(host, "Call next opener");
-    await host.getByLabel("Wrapped gift").selectOption({ index: 1 });
+    await host.getByRole("combobox", { name: /^Wrapped gift/ }).selectOption({ index: 1 });
     await host.getByLabel("Revealed gift name").fill(name);
     const [opened] = await Promise.all([
       host.waitForResponse((response) => response.url().endsWith("/commands") && response.request().method() === "POST"),
@@ -180,9 +185,12 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
     }
   }
   let state = await answer(host, "Start Round 2");
+  await expect(host.getByRole("heading", { name: "Round 2", exact: true })).toBeVisible();
+  await expect(room.getByText("Round 2", { exact: true })).toBeVisible();
   const beforeSwap = state.publicBoard.gifts.find((gift: { name: string }) => gift.name === "Lamp");
   await host.getByRole("tab", { name: "Gifts", exact: true }).click();
   const giftDirectory = host.getByRole("tabpanel", { name: "Gifts" });
+  await expect(giftDirectory.getByText(/Mystery Box (Red|Blue)/i)).toHaveCount(0);
   await expect(giftDirectory.locator(".gift-row").filter({ hasText: "Lamp" }).locator("img")).toHaveJSProperty("naturalWidth", 256);
   await host.getByRole("tab", { name: "Players", exact: true }).click();
   await expect(host.getByRole("tabpanel", { name: "Players" }).getByText("Maya", { exact: true })).toBeVisible();
@@ -191,6 +199,8 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   const myPlayer = state.publicBoard.players.find((player: { name: string }) => player.name === "Maya");
   const takerRow = phone.locator(".player-row").filter({ has: phone.getByText(taker.name, { exact: true }) });
   await phone.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(phone.getByRole("heading", { name: "Round 2", exact: true })).toBeVisible();
+  expect((await phone.locator(".brand-bar").boundingBox())!.height).toBeLessThanOrEqual(44);
   await expect(phone.locator(".own-status__now")).toContainText(taker.name);
   await expect(phone.locator(".own-status__turn")).toContainText("Your turn");
   await expect(phone.locator(".own-status").getByRole("img", { name: `Swap tokens: ${myPlayer.tokens}` })).toBeVisible();
@@ -211,20 +221,57 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   await expect(phone.locator(".own-status")).toContainText(/Scheduled turn/);
   await expect(takerRow.locator(".swap-tokens__icon")).toHaveCount(taker.tokens - 1);
   await phone.getByRole("tab", { name: "Gifts", exact: true }).click();
+  await expect(phone.locator(".gift-row").filter({ hasText: /Mystery Box (Red|Blue)/i })).toHaveCount(0);
   const photographedGift = phone.locator(".gift-row").filter({ hasText: "Lamp" });
   await expect(photographedGift).toContainText(afterSwap.holderName);
   await expect(photographedGift.locator("img")).toHaveJSProperty("naturalWidth", 256);
   await expect(photographedGift.locator("img")).toHaveCSS("border-radius", "50%");
   await expectPageFitsPhone(phone);
+
+  state = await answer(host, "Pass");
+  const shielded = state.publicBoard.gifts.find((gift: { shielded: boolean }) => gift.shielded);
+  expect(shielded).toBeDefined();
+  await phone.getByRole("button", { name: "Refresh", exact: true }).click();
+  const shieldedRow = phone.locator(".gift-row").filter({ has: phone.getByText(shielded.name, { exact: true }) });
+  await expect(shieldedRow.getByText("Unavailable", { exact: true })).toBeVisible();
+  await expect(shieldedRow.getByRole("img", { name: "Shielded" })).toBeVisible();
+  await shieldedRow.scrollIntoViewIfNeeded();
+  await expect(phone.getByRole("heading", { name: "Round 2", exact: true })).toBeInViewport();
   while (state.snapshot.game.phase === "round2") state = await answer(host, "Pass");
 
   state = await answer(host, "Draw next scheduled player");
+  await expect(room.getByText("Round 3", { exact: true })).toBeVisible();
+  await expect(room.locator(".board-live__count").filter({ hasText: "Still trading" }).locator("dd")).toHaveText("3");
+  await expect(room.locator(".board-live__count").filter({ hasText: "Still to draw" }).locator("dd")).toHaveText("2");
   await phone.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(phone.getByText(/Last checked/)).toBeVisible();
-  await expect(phone.getByText(/no offer · swap goes through/).first()).toBeVisible();
-  await expect(phone.getByText(/stays unlocked if the swap goes through/).first()).toBeVisible();
+  await expect(phone.getByRole("heading", { name: "Round 3", exact: true })).toBeVisible();
+  const boxRows = phone.locator(".gift-row").filter({ hasText: /Mystery Box (Red|Blue)/i });
+  await expect(boxRows).toHaveCount(2);
+  await expect(boxRows.getByText("Available", { exact: true })).toHaveCount(2);
+  await expect(phone.getByText(/\d+\.\d+% Defensive Lock/i).first()).toBeVisible();
+  await expect(phone.getByText(/\d+\.\d+% Take Lock/i).first()).toBeVisible();
+  const lockInfo = phone.getByRole("button", { name: /Explain lock odds for/ }).first();
+  await lockInfo.click();
+  const lockDialog = phone.getByRole("dialog", { name: "How lock odds work" });
+  await expect(lockDialog).toContainText(/holder chooses/i);
+  await expect(lockDialog).toContainText(/if the swap goes through/i);
+  await phone.keyboard.press("Escape");
+  await expect(lockDialog).toHaveCount(0);
+  await expect(lockInfo).toBeFocused();
   await phone.getByRole("tab", { name: "Players" }).click();
-  await expect(phone.getByText(/Draw weight/).first()).toBeVisible();
+  const eligible = state.publicBoard.players.find((player: { drawStatus: string }) => player.drawStatus === "awaiting-draw");
+  const drawnRow = phone.locator(".player-row").filter({ has: phone.getByText(eligible.name, { exact: true }) });
+  const drawOdds = drawnRow.getByText(/\d+\.\d+% Draw Odds/i);
+  await expect(drawOdds).toBeVisible();
+  const fullRosterOdds = await drawOdds.innerText();
+  await phone.getByRole("searchbox", { name: "Search players or gifts" }).fill(eligible.name);
+  await expect(drawOdds).toHaveText(fullRosterOdds);
+  await drawnRow.getByRole("button", { name: `Explain draw odds for ${eligible.name}` }).click();
+  const drawDialog = phone.getByRole("dialog", { name: "How draw odds work" });
+  await expect(drawDialog).toContainText(/eligible draw weights/i);
+  await drawDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(drawDialog).toHaveCount(0);
   await expectPageFitsPhone(phone);
   await phone.getByRole("tab", { name: /^Pool/ }).click();
   const pick = phone.getByLabel("Pick 1", { exact: true });
@@ -242,7 +289,9 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   await expect(room.getByText(pending ? "Defensive lock offer!" : /No defensive lock/)).toBeVisible();
   await host.reload();
   await room.reload();
-  await expect(room.locator("h1")).toContainText(state.publicBoard.prompt);
+  const roomDecider = state.publicBoard.players.find((player: { id: string }) => player.id === state.publicBoard.decisionPlayerId);
+  await expect(room.getByRole("heading", { level: 1, name: roomDecider?.name ?? state.publicBoard.prompt, exact: true })).toBeVisible();
+  await expect(room.locator(".board-outcome")).toHaveCount(0);
   if (pending) {
     await expect(host.getByRole("button", { name: "Allow swap" })).toBeVisible();
     state = await answer(host, "Allow swap");

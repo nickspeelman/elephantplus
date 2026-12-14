@@ -6,7 +6,6 @@ import {
   Notice,
   Panel,
   Person,
-  PhaseBadge,
   PhotoControl,
   PlayerRows,
   PublicOrder,
@@ -15,6 +14,9 @@ import {
   SearchBox,
   Shell,
   SwapTokens,
+  currentDrawOddsPercent,
+  giftsForPhase,
+  playerIsEligibleForDraw,
   relativeTimestamp,
   useJoinUrl,
 } from "./components";
@@ -29,6 +31,7 @@ import {
   text,
   type NormalizedSnapshot,
 } from "./model";
+import { InfoButton } from "./InfoButton";
 import { usePhotoData, useSnapshotWithPhotos } from "./usePhotos";
 import "./player-layout.css";
 
@@ -66,21 +69,15 @@ export function playerTurnSummary(snapshot: NormalizedSnapshot, playerId?: strin
       return { headline: "Out of the draw", detail: "Your gift is locked." };
     }
     if (drawStatus === "awaiting-draw" || drawStatus.includes("awaiting")) {
-      const eligible = snapshot.players.filter((candidate) => {
-        const status = (candidate.drawStatus ?? candidate.passStatus ?? "").toLowerCase();
-        return (status === "awaiting-draw" || status.includes("awaiting")) && typeof candidate.drawWeight === "number";
-      });
-      const totalWeight = eligible.reduce((sum, candidate) => sum + Math.max(0, candidate.drawWeight ?? 0), 0);
-      const chance = typeof player.drawWeight === "number" && totalWeight > 0
-        ? Math.max(0, player.drawWeight) / totalWeight * 100
-        : undefined;
+      const eligible = snapshot.players.filter(playerIsEligibleForDraw);
+      const chance = currentDrawOddsPercent(player, snapshot.players);
       const facts = [
         typeof player.drawWeight === "number" ? `${player.drawWeight.toFixed(2)}× draw weight` : undefined,
         player.drawRank ? `#${player.drawRank} of ${eligible.length}` : undefined,
       ].filter(Boolean).join(" · ");
       return {
-        headline: chance === undefined ? "Eligible for the next draw" : `${chance.toFixed(1)}% draw share at last check`,
-        detail: facts ? `${facts} · Actual odds update until the chain ends; the draw is random.` : "Actual odds update until the chain ends; the draw is random.",
+        headline: chance === undefined ? "Eligible for the next draw" : `${chance.toFixed(1)}% draw share`,
+        detail: facts ? `At last check: ${facts}. Actual odds update until the chain ends; the draw is random.` : "Actual odds update until the chain ends; the draw is random.",
       };
     }
     if (drawStatus === "already-drawn-this-pass" || drawStatus.includes("next-pass")) {
@@ -216,17 +213,24 @@ function OwnStatus({ snapshot }: { snapshot: NormalizedSnapshot }) {
   return (
     <section className={`own-status ${isMyDecision ? "own-status--action" : ""}`} aria-label="Current game status">
       <div className="own-status__now">
-        <p className="eyebrow">{isMyDecision ? "Your decision — acting now" : "Acting now"}</p>
+        <p className="eyebrow">Acting now</p>
         <Person player={decider} prominent={isMyDecision} />
-        <span className="own-status__instruction">
-          {isMyDecision ? "Tell the host your choice." : decider ? "No phone action needed." : "Waiting for the next decision."}
-        </span>
+        {isMyDecision && <span className="own-status__instruction">Tell the host your choice.</span>}
         {scheduled && <span className="own-status__scheduled-line">Scheduled turn: <b>{scheduled.name}</b> ({scheduled.pronouns})</span>}
       </div>
       <div className="own-status__turn">
-        <p className="eyebrow">Your turn</p>
+        <div className="own-status__label">
+          <p className="eyebrow">Your turn</p>
+          {turn.detail && (
+            <InfoButton
+              label="Explain your turn timing"
+              title={snapshot.phase.toLowerCase().includes("round3") ? "How the Round 3 draw works" : "How scheduled turns work"}
+            >
+              <p>{turn.detail}</p>
+            </InfoButton>
+          )}
+        </div>
         <strong>{turn.headline}</strong>
-        {turn.detail && <span>{turn.detail}</span>}
       </div>
       <div className="own-status__gift">
         <p className="eyebrow">Your gift</p>
@@ -234,7 +238,6 @@ function OwnStatus({ snapshot }: { snapshot: NormalizedSnapshot }) {
         <span>{ownGift?.state ?? me?.status}</span>
       </div>
       {round2 && <div className="own-status__tokens"><SwapTokens count={me?.tokens ?? 0} /></div>}
-      <div className="own-status__phase"><PhaseBadge phase={snapshot.phase} /></div>
     </section>
   );
 }
@@ -267,7 +270,8 @@ function DirectoryView({
     if (scrollRef.current) scrollRef.current.scrollTop = Number(sessionStorage.getItem(`${preferenceKey}-${mode}-scroll`) ?? 0);
   }, [preferenceKey, mode]);
   const query = search.trim().toLocaleLowerCase();
-  const gifts = snapshot.gifts.filter((gift) => `${gift.name} ${gift.holderName}`.toLocaleLowerCase().includes(query));
+  const gifts = giftsForPhase(snapshot.gifts, snapshot.phase)
+    .filter((gift) => `${gift.name} ${gift.holderName}`.toLocaleLowerCase().includes(query));
   const players = snapshot.players.filter((player) => {
     const searchMatch = `${player.name} ${player.giftName ?? ""}`.toLocaleLowerCase().includes(query);
     const unlockedMatch = !unlockedOnly || !/locked|out of/i.test(player.status);
@@ -283,11 +287,11 @@ function DirectoryView({
       </div>
       <div ref={scrollRef} className="player-directory__scroll" onScroll={(event) => sessionStorage.setItem(`${preferenceKey}-${mode}-scroll`, String(event.currentTarget.scrollTop))}>
         {mode === "gifts" && snapshot.phase.toLowerCase().includes("round2") && !snapshot.gifts.some((gift) => /shielded/i.test(gift.state)) && (
-          <Notice tone="info">No gift shielded</Notice>
+          <p className="player-directory__quiet-status" role="status">No gift is shielded.</p>
         )}
         {mode === "gifts"
-          ? <GiftRows gifts={gifts} onHolderSelect={followHolder} />
-          : <PlayerRows players={players} ownPlayerId={snapshot.ownPlayerId} phase={snapshot.phase} onGiftSelect={followGift} />}
+          ? <GiftRows gifts={gifts} phase={snapshot.phase} onHolderSelect={followHolder} />
+          : <PlayerRows players={players} drawRoster={snapshot.players} ownPlayerId={snapshot.ownPlayerId} phase={snapshot.phase} onGiftSelect={followGift} />}
       </div>
     </Panel>
   );
@@ -579,10 +583,9 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
               <Panel title="Turn order"><PublicOrder snapshot={snapshot} /></Panel>
             )}
             {phase.includes("round3") && (
-              <Panel title="Round 3 draw" subtitle={`${tradingCount} players still trading · ${pendingCount} waiting to be drawn this pass`}>
+              <Panel title="Initiative" subtitle={`${tradingCount} players still trading · ${pendingCount} waiting to be drawn this pass`}>
                 <div className="player-live-summary">
-                  <p>Draw weights and pass status stay public throughout the round.</p>
-                  <button className="button button--quiet" type="button" onClick={() => chooseSection("players")}>View player weights</button>
+                  <button className="button button--quiet" type="button" onClick={() => chooseSection("players")}>View draw odds</button>
                 </div>
               </Panel>
             )}
@@ -703,9 +706,11 @@ export default function PlayerApp() {
   }
 
   if (loading) return <Shell eyebrow="Player phone"><Busy label="Finding your seat…" /></Shell>;
+  const phase = displaySnapshot?.phase.toLowerCase();
   return (
     <Shell
       eyebrow="Player phone"
+      phase={phase && ["opening", "round2", "round3"].includes(phase) ? phase : undefined}
       actions={snapshot ? <RefreshStatus lastChecked={lastChecked} onRefresh={() => void refresh()} refreshing={refreshing} /> : undefined}
     >
       {error && <Notice tone="error">{error} <button className="text-button" type="button" onClick={() => void refresh()}>Try again</button></Notice>}

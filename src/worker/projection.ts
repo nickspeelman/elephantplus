@@ -47,7 +47,7 @@ function unavailableReason(state: GameState, giftId: string, actorId?: string): 
   }
   if (state.phase === "round3" && state.round3?.turn) {
     const turn = state.round3.turn;
-    if (turn.lastSuccessfulSwap?.attackerId === (holder.kind === "player" ? holder.playerId : undefined)) {
+    if (holder.kind === "player" && turn.lastSuccessfulSwap?.attackerId === holder.playerId) {
       return "No immediate swap-back.";
     }
     const heldGiftId = giftOfPlayer(state, actorId);
@@ -242,7 +242,7 @@ function augmentPublic(state: GameState, asOf: string, joinUrl?: string): Record
       defensiveLockOdds: preview?.defensiveOfferProbability ?? offer?.defenseOdds,
       defensiveOfferPending: offer ? true : undefined,
       takeLockOdds: preview?.takeLockProbabilityIfSwapGoesThrough ?? offer?.takeLockProbabilityIfSwapGoesThrough,
-      unavailableReason: preview?.unavailableReason ?? unavailableReason(state, id, actorId),
+      unavailableReason: preview ? preview.unavailableReason : unavailableReason(state, id, actorId),
     };
   });
   const order = state.phase === "opening"

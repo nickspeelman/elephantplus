@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { GiftRows, Person, PhaseBadge, PublicOrder, QrJoin } from "./components";
+import { Avatar, Person, QrJoin, WhiteElephantMark } from "./components";
 import {
   asArray,
   asRecord,
@@ -10,10 +10,10 @@ import {
   playerName,
   settlementView,
   text,
-  type JsonRecord,
   type NormalizedSnapshot,
   type PublicEventView,
 } from "./model";
+import "./board-layout.css";
 
 function eventLabel(event: PublicEventView): string {
   const type = event.type;
@@ -40,7 +40,7 @@ function eventLabel(event: PublicEventView): string {
 }
 
 const roomEffects = new Set([
-  "GIFT_REVEALED", "ROUND_2_SWAP_COMPLETED", "SHIELD_MOVED", "TAKE_ATTEMPTED",
+  "GIFT_REVEALED", "ROUND_2_SWAP_COMPLETED", "TAKE_ATTEMPTED",
   "DEFENSE_ROLLED", "DEFENSIVE_DECISION_RESOLVED", "SWAP_COMPLETED", "LOCK_ODDS_CHANGED", "GIFT_LOCKED", "POOL_CLOSED",
 ]);
 
@@ -61,9 +61,8 @@ function BoardLobby({ snapshot }: { snapshot: NormalizedSnapshot }) {
   return (
     <div className="board-lobby">
       <div className="board-lobby__intro">
-        <p className="board-kicker">Welcome to</p>
-        <h1>ELEPHANT<span>+</span></h1>
-        <p>Scan to join. Add your name and pronouns, then keep your phone handy for the zonk pool.</p>
+        <WhiteElephantMark label="" />
+        <h1>Scan to join</h1>
       </div>
       <QrJoin url={joinUrl} code={snapshot.code} />
       <section className="board-roster">
@@ -80,7 +79,7 @@ function BoardResult({ snapshot }: { snapshot: NormalizedSnapshot }) {
   const result = settlementView(snapshot);
   return (
     <div className="board-result">
-      <p className="board-kicker">Mystery Box reveal</p>
+      <p className="board-kicker">{snapshot.phase.toLowerCase() === "finished" ? "Game over" : "Mystery Box reveal"}</p>
       <h1>The boxes are open</h1>
       <div className="box-reveal-grid">
         <article><span>Red Mystery Box</span><strong>{result.redResult}</strong></article>
@@ -97,61 +96,88 @@ function BoardResult({ snapshot }: { snapshot: NormalizedSnapshot }) {
   );
 }
 
+function BoardOutcome({ snapshot, event }: { snapshot: NormalizedSnapshot; event: PublicEventView }) {
+  const target = asRecord(event.data.target);
+  const giftId = event.giftId ?? text(target.giftId);
+  const gift = snapshot.gifts.find((item) => item.id === giftId);
+  const attacker = text(event.data.attackerId ?? event.data.actorId);
+  const defender = text(target.playerId ?? event.data.defenderId);
+  const defensiveOdds = percent(event.data.probability);
+  const roll = percent(event.data.roll);
+  return (
+    <div className="board-outcome" role="status">
+      <strong>{eventLabel(event)}</strong>
+      {event.type === "TAKE_ATTEMPTED" && gift && (
+        <span>{playerName(snapshot, attacker)} tried to take {gift.name} from {defender ? playerName(snapshot, defender) : "the host"}.</span>
+      )}
+      {(event.type === "GIFT_REVEALED" || event.type === "GIFT_LOCKED") && gift && <span>{gift.name}</span>}
+      {event.type === "LOCK_ODDS_CHANGED" && event.beforeOdds !== undefined && event.afterOdds !== undefined && (
+        <span>{gift && `${gift.name} · `}{event.beforeOdds.toFixed(1)}% to <b>{event.afterOdds.toFixed(1)}%</b></span>
+      )}
+      {event.type === "DEFENSE_ROLLED" && defensiveOdds && roll && (
+        <span>{defensiveOdds} defensive lock odds · rolled {roll}</span>
+      )}
+    </div>
+  );
+}
+
+const boardPhases: Record<string, string> = {
+  opening: "Round 1",
+  round2: "Round 2",
+  round3: "Round 3",
+  reveal: "Mystery Box reveal",
+};
+
 function BoardPlay({ snapshot, event }: { snapshot: NormalizedSnapshot; event?: PublicEventView }) {
   const decider = snapshot.players.find((player) => player.id === snapshot.decisionPlayerId);
   const scheduled = snapshot.players.find((player) => player.id === snapshot.scheduledPlayerId);
-  const relevantGiftId = event?.giftId ?? "";
-  const relevantGift = snapshot.gifts.find((gift) => gift.id === relevantGiftId);
-  const target = asRecord(event?.data.target);
-  const attacker = text(event?.data.attackerId ?? event?.data.actorId);
-  const defender = text(target.playerId ?? event?.data.defenderId);
   const phase = snapshot.phase.toLowerCase();
+  const actorPrefix = decider && `${decider.name} (${decider.pronouns}), `;
+  const spokenPrompt = actorPrefix && snapshot.prompt.startsWith(actorPrefix)
+    ? `${snapshot.prompt.charAt(actorPrefix.length).toUpperCase()}${snapshot.prompt.slice(actorPrefix.length + 1)}`
+    : snapshot.prompt;
+  const trading = snapshot.players.filter((player) => player.status === "trading");
+  const awaitingDraw = trading.filter((player) => (player.drawStatus ?? player.passStatus) === "awaiting-draw");
+
   return (
-    <div className="board-play">
-      <header className="board-topbar">
-        <div className="board-wordmark">ELEPHANT<span>+</span></div>
-        <PhaseBadge phase={snapshot.phase} />
+    <main className="board-live">
+      <header className="board-live__header">
+        <p className="board-live__phase">{boardPhases[phase] ?? snapshot.phase}</p>
       </header>
-      <section className="board-call">
-        <p className="board-kicker">Who decides now</p>
-        <Person player={decider ?? scheduled} prominent />
-        <h1>{snapshot.prompt}</h1>
-        <div className="board-schedule-context">
-          <span>Scheduled turn <b>{scheduled?.name ?? "—"}</b></span>
-          {snapshot.nextScheduledPlayerId && <span>Up next <b>{playerName(snapshot, snapshot.nextScheduledPlayerId)}</b></span>}
-        </div>
-      </section>
-      <section className="board-detail-grid">
-        {event && (
-          <article className="board-event" key={event.key}>
-            <p className="eyebrow">Committed result</p>
-            <strong>{eventLabel(event)}</strong>
-            {event.type === "TAKE_ATTEMPTED" && relevantGift && (
-              <p>{playerName(snapshot, attacker)} tried to take {relevantGift.name} from {defender ? playerName(snapshot, defender) : "the host"}.</p>
-            )}
-            {event.beforeOdds !== undefined && event.afterOdds !== undefined && (
-              <div className="odds-change">
-                <span>{event.beforeOdds.toFixed(1)}%</span>
-                <i aria-hidden="true">to</i>
-                <b>{event.afterOdds.toFixed(1)}%</b>
+      <div className="board-live__main">
+        <section className="board-live__call" aria-live="polite" aria-atomic="true">
+          {decider ? (
+            <>
+              <p className="board-live__label">Acting now</p>
+              <div className="board-live__person">
+                <Avatar player={decider} large />
+                <div>
+                  <h1>{decider.name}</h1>
+                  <p className="board-live__pronouns">{decider.pronouns}</p>
+                </div>
               </div>
-            )}
-            {event.type === "DEFENSE_ROLLED" && (
-              <p>{percent(event.data.probability)} defensive lock odds · roll {percent(event.data.roll)} · {event.data.hit ? "hit" : "miss"}</p>
-            )}
-          </article>
+              <p className="board-live__prompt">{spokenPrompt}</p>
+              {scheduled && scheduled.id !== decider.id && (
+                <p className="board-live__scheduled">Scheduled turn <strong>{scheduled.name}</strong></p>
+              )}
+            </>
+          ) : <h1 className="board-live__cue">{snapshot.prompt}</h1>}
+        </section>
+        {phase === "round3" && (
+          <dl className="board-live__counts" aria-label="Round 3 counts">
+            <div className="board-live__count">
+              <dt>Still trading</dt>
+              <dd>{trading.length}</dd>
+            </div>
+            <div className="board-live__count">
+              <dt>Still to draw</dt>
+              <dd>{awaitingDraw.length}</dd>
+            </div>
+          </dl>
         )}
-        {relevantGift && event?.type !== "TAKE_ATTEMPTED" && <article className="board-gift"><GiftRows gifts={[relevantGift]} /></article>}
-        {(phase.includes("opening") || phase.includes("round2")) && <article className="board-order"><p className="eyebrow">Public order</p><PublicOrder snapshot={snapshot} /></article>}
-        {phase.includes("round3") && (
-          <article className="board-active-summary">
-            <p className="eyebrow">Live draw</p>
-            <strong>{snapshot.players.filter((player) => !/locked|out of/i.test(player.status)).length} players still trading</strong>
-            <span>{snapshot.players.filter((player) => /awaiting|pending/i.test(player.passStatus ?? player.status)).length} still to be drawn this pass</span>
-          </article>
-        )}
-      </section>
-    </div>
+      </div>
+      {event && <BoardOutcome key={event.key} snapshot={snapshot} event={event} />}
+    </main>
   );
 }
 
@@ -235,7 +261,7 @@ export default function BoardApp() {
 
   useEffect(() => {
     if (!currentEvent) return;
-    const timer = window.setTimeout(() => setCurrentEvent(undefined), reducedMotion ? 550 : 1_800);
+    const timer = window.setTimeout(() => setCurrentEvent(undefined), reducedMotion ? 550 : 1_350);
     return () => window.clearTimeout(timer);
   }, [currentEvent, reducedMotion]);
 
@@ -243,9 +269,9 @@ export default function BoardApp() {
   if (!gameId) return <div className="board-error"><h1>Room board needs a game ID</h1><p>Open this window from the host console.</p></div>;
   if (!snapshot) return (
     <div className="board-waiting">
-      <div className="board-wordmark">ELEPHANT<span>+</span></div>
+      <WhiteElephantMark />
       <h1>Waiting for the host console</h1>
-      <p>Keep the host tab open on this laptop. This board never connects to the game API.</p>
+      <p>Keep the host tab open on this laptop.</p>
       <span className="connection-pill connection-pill--stale">Console not connected</span>
     </div>
   );
@@ -253,7 +279,7 @@ export default function BoardApp() {
   return (
     <div className={`room-board ${reducedMotion ? "reduce-motion" : ""}`}>
       {snapshot.phase.toLowerCase() === "lobby" ? <BoardLobby snapshot={snapshot} /> : result ? <BoardResult snapshot={snapshot} /> : <BoardPlay snapshot={snapshot} event={currentEvent} />}
-      <span className={`connection-pill ${connected ? "" : "connection-pill--stale"}`}>{connected ? "Host console connected" : "Showing last known state"}</span>
+      {!connected && <span className="connection-pill connection-pill--stale" role="status">Showing last known state</span>}
     </div>
   );
 }

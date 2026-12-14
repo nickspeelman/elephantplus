@@ -4,10 +4,11 @@ import {
   Busy,
   ConfirmForm,
   GiftRows,
+  giftsForPhase,
   Notice,
   Panel,
   Person,
-  PhaseBadge,
+  RoundHeading,
   PlayerRows,
   PublicOrder,
   QrJoin,
@@ -324,7 +325,7 @@ function HostActionPanel({ snapshot, send, exportGame }: {
                   {legalTargets.length > 5 && <SearchBox value={targetQuery} onChange={setTargetQuery} placeholder="Find an eligible gift" />}
                 </div>
                 {visibleTargets.length ? (
-                  <div className="host-scroll host-scroll--targets"><GiftRows gifts={visibleTargets} selectable selected={selected?.id} onSelect={setSelected} /></div>
+                  <div className="host-scroll host-scroll--targets"><GiftRows gifts={visibleTargets} phase={snapshot.phase} selectable selected={selected?.id} onSelect={setSelected} /></div>
                 ) : <p className="empty-copy">No eligible gifts match your search.</p>}
               </div>
             )}
@@ -385,7 +386,7 @@ function HostGame({
   const activeTab = tab === "order" && !hasPublicOrder ? "players" : tab;
   const tabs = HOST_TABS.filter(({ id }) => id !== "order" || hasPublicOrder);
   const playerResults = snapshot.players.filter((player) => matchesHostSearch(playerQuery, player.name, player.pronouns, player.giftName));
-  const giftResults = snapshot.gifts.filter((gift) => matchesHostSearch(giftQuery, gift.name, gift.holderName));
+  const giftResults = giftsForPhase(snapshot.gifts, snapshot.phase).filter((gift) => matchesHostSearch(giftQuery, gift.name, gift.holderName));
 
   function moveTab(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const count = tabs.length;
@@ -443,7 +444,7 @@ function HostGame({
             <SearchBox value={playerQuery} onChange={setPlayerQuery} placeholder="Find a player" />
             <div className="host-scroll host-scroll--reference">
               {playerResults.length ? (
-                <PlayerRows players={playerResults} phase={snapshot.phase} onGiftSelect={(player) => {
+                <PlayerRows players={playerResults} drawRoster={snapshot.players} showDrawWeight phase={snapshot.phase} onGiftSelect={(player) => {
                   setGiftQuery(player.giftName ?? "");
                   setTab("gifts");
                   tabButtons.current.gifts?.focus();
@@ -671,12 +672,12 @@ export default function HostApp() {
         eyebrow="Host console"
         actions={(
           <>
-            {snapshot && <PhaseBadge phase={snapshot.phase} />}
             {snapshot && <button className="button button--quiet" type="button" onClick={() => window.open(boardUrl, "elephant-room-board")}>Open room board</button>}
             <button className="text-button" type="button" onClick={signOut}>Sign out</button>
           </>
         )}
       >
+        {displaySnapshot && <RoundHeading phase={displaySnapshot.phase} />}
         {error && <Notice tone="error">{error}</Notice>}
         {!displaySnapshot ? <GameChooser onGame={accept} /> : displaySnapshot.phase.toLowerCase() === "lobby" ? (
           <HostLobby snapshot={displaySnapshot} onCommand={send} onRecovery={recovery} />

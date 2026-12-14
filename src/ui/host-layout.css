@@ -1,8 +1,3 @@
-.host-view .brand-bar {
-  min-height: 4rem;
-  padding-block: 0.5rem;
-}
-
 .host-view .page--wide {
   padding-block: 0.95rem 2rem;
 }
@@ -329,10 +324,6 @@
 }
 
 @media (max-width: 640px) {
-  .host-view .header-actions .phase-badge {
-    display: inline-flex;
-  }
-
   .host-view .host-lobby-roster .panel__header {
     flex-wrap: wrap;
     gap: 0.5rem;

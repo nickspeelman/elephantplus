@@ -36,6 +36,7 @@ describe("player phone UI contracts", () => {
     expect(source).toContain('event.key === "ArrowRight"');
     expect(source).toContain('event.key === "Home"');
     expect(source).toContain('tabIndex={activeSection === section.id ? 0 : -1}');
+    expect(source).toContain('label="Explain your turn timing"');
   });
 
   it("keeps scheduled calls separate from acting inside a Round 2 chain", () => {
@@ -75,8 +76,8 @@ describe("player phone UI contracts", () => {
     });
 
     expect(playerTurnSummary(snapshot, "p1")).toEqual({
-      headline: "66.7% draw share at last check",
-      detail: "2.00× draw weight · #1 of 2 · Actual odds update until the chain ends; the draw is random.",
+      headline: "66.7% draw share",
+      detail: "At last check: 2.00× draw weight · #1 of 2. Actual odds update until the chain ends; the draw is random.",
     });
   });
 });

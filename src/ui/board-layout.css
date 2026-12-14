@@ -1,0 +1,227 @@
+.room-board .board-live {
+  display: grid;
+  min-height: calc(100vh - clamp(3rem, 6vw, 7rem));
+  grid-template-rows: auto minmax(0, 1fr) minmax(4.5rem, auto);
+  gap: clamp(0.9rem, 2vw, 2rem);
+  max-width: 115rem;
+  margin-inline: auto;
+}
+
+.board-live__phase {
+  width: fit-content;
+  margin: 0;
+  padding: 0.22em 0.5em;
+  border-radius: 0.3em;
+  color: #17142e;
+  background: var(--orange);
+  font-size: clamp(1.8rem, 4vw, 4.5rem);
+  font-weight: 900;
+  letter-spacing: -0.035em;
+  line-height: 1;
+}
+
+.board-live__main {
+  display: flex;
+  align-items: center;
+  gap: clamp(1.8rem, 4vw, 5rem);
+  min-width: 0;
+  padding-block: 0.5rem;
+}
+
+.board-live__call {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.board-live__label,
+.board-live__pronouns,
+.board-live__prompt,
+.board-live__scheduled,
+.board-live__call h1 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.board-live__label {
+  margin-bottom: 0.45rem;
+  color: var(--muted);
+  font-size: clamp(1rem, 1.7vw, 1.5rem);
+  font-weight: 750;
+}
+
+.board-live__person {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: clamp(0.65rem, 1.65vw, 1.75rem);
+}
+
+.board-live__person h1 {
+  font-size: clamp(2.5rem, 7.3vw, 8.5rem);
+  line-height: 0.95;
+}
+
+.board-live__person .avatar {
+  width: clamp(3.2rem, 6vw, 7.25rem);
+  height: clamp(3.2rem, 6vw, 7.25rem);
+  font-size: clamp(1.1rem, 2.35vw, 2.7rem);
+}
+
+.board-live__pronouns,
+.board-live__scheduled {
+  color: var(--muted);
+  font-size: clamp(1.05rem, 1.85vw, 1.85rem);
+}
+
+.board-live__pronouns {
+  margin-top: 0.35rem;
+}
+
+.board-live__prompt,
+.board-live__call .board-live__cue {
+  max-width: 30ch;
+  font-size: clamp(1.65rem, 3.45vw, 4.1rem);
+  font-weight: 750;
+  line-height: 1.15;
+}
+
+.board-live__prompt {
+  margin-top: clamp(0.65rem, 1.5vw, 1.75rem);
+}
+
+.board-live__scheduled {
+  margin-top: clamp(0.55rem, 1vw, 1.1rem);
+}
+
+.board-live__scheduled strong {
+  margin-inline-start: 0.3em;
+  color: var(--ink);
+}
+
+.board-live__counts {
+  display: grid;
+  flex: 0 0 34%;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: clamp(1rem, 2.4vw, 2.75rem);
+  min-width: 0;
+  margin: 0;
+  padding-inline-start: clamp(1rem, 2.4vw, 2.75rem);
+  border-inline-start: 1px solid var(--line);
+}
+
+.board-live__count {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.board-live__count dt {
+  color: var(--muted);
+  font-size: clamp(1rem, 1.8vw, 1.85rem);
+  line-height: 1.2;
+}
+
+.board-live__count dd {
+  grid-row: 1;
+  margin: 0;
+  color: var(--ink);
+  font-size: clamp(2.65rem, 6vw, 7rem);
+  font-variant-numeric: tabular-nums;
+  font-weight: 950;
+  line-height: 1;
+}
+
+.board-outcome {
+  display: flex;
+  grid-row: 3;
+  flex-wrap: wrap;
+  align-content: center;
+  align-items: baseline;
+  gap: 0.25rem 1em;
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: clamp(1rem, 1.65vw, 1.65rem);
+  animation: board-outcome-in 160ms ease-out;
+}
+
+.board-outcome strong,
+.board-outcome b {
+  color: var(--ink);
+}
+
+@keyframes board-outcome-in {
+  from { opacity: 0; }
+}
+
+.room-board .board-lobby {
+  grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.28fr);
+  grid-template-rows: auto auto;
+  align-content: center;
+  gap: clamp(1rem, 2.4vw, 2.5rem);
+  max-width: 105rem;
+  margin-inline: auto;
+}
+
+.room-board .board-lobby__intro {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: clamp(0.65rem, 1.25vw, 1.5rem);
+}
+
+.room-board .board-lobby__intro h1 {
+  margin: 0;
+  font-size: clamp(2.25rem, 5vw, 4.5rem);
+  line-height: 1;
+}
+
+.room-board .board-lobby__intro .brand-mark,
+.board-waiting .brand-mark {
+  width: clamp(1.85rem, 3vw, 3.25rem);
+  height: clamp(1.85rem, 3vw, 3.25rem);
+}
+
+.room-board .board-lobby .qr-frame {
+  width: min(100%, 45vh, 25rem);
+}
+
+.room-board .board-roster {
+  align-self: center;
+  padding: clamp(0.65rem, 1.5vw, 1.2rem);
+}
+
+.room-board .board-roster > div {
+  gap: 0.35rem 0.55rem;
+}
+
+.room-board .board-roster .person {
+  padding: 0.28rem 0.45rem;
+}
+
+@media (max-width: 780px) {
+  .board-live__main {
+    flex-direction: column;
+    justify-content: center;
+    align-items: stretch;
+  }
+
+  .board-live__call {
+    flex: 0 1 auto;
+  }
+
+  .board-live__counts {
+    flex: 0 0 auto;
+    width: min(100%, 25rem);
+    padding-block-start: 0.9rem;
+    padding-inline-start: 0;
+    border-block-start: 1px solid var(--line);
+    border-inline-start: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .room-board .board-lobby {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

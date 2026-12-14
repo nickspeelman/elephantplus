@@ -30,11 +30,21 @@ it("calls on Lee for the committed Lamp defense, and resumes it after a reload",
   context.random = new SequenceRandom([0, 0, 0.5], 0.5);
   run("DRAW_ROUND_3");
   expect(state.round3?.scheduledPlayerId).toBe(maya);
+
+  const project = () => hostSnapshot(state, now, { joinUrl: "https://rehearsal.example.org", recentEvents: [], photoRevisions: [] });
+  expect(project().publicBoard).toMatchObject({
+    gifts: expect.arrayContaining(["Red", "Blue"].map((color) => expect.objectContaining({
+      name: `Mystery Box ${color}`,
+      defensiveLockOdds: 0,
+      takeLockOdds: 0,
+      unavailableReason: undefined,
+    }))),
+  });
+
   const attempted = run("ROUND_3_TAKE", { target: { kind: "player", playerId: lee } });
   expect(attempted.events.filter((event) => event.type === "DEFENSE_ROLLED")).toHaveLength(1);
   expect(state.round3?.turn?.pendingDefense?.roll).toBe(0);
 
-  const project = () => hostSnapshot(state, now, { joinUrl: "https://rehearsal.example.org", recentEvents: [], photoRevisions: [] });
   const offered = project();
   expect(offered.host).toMatchObject({ decisionPlayerId: lee, prompt: "Lee (they/them), lock Lamp or allow the swap?" });
   expect(offered.publicBoard).toMatchObject({

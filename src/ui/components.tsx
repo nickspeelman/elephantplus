@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import QRCode from "qrcode";
+import elephantMark from "./elephant-white.png";
 import { apiRequest } from "./api";
+import { InfoButton } from "./InfoButton";
 import { prepareCameraJpeg } from "./images";
 import { PhotoCrop } from "./PhotoCrop";
 import {
@@ -10,33 +12,54 @@ import {
   formatAge,
   playerName,
 } from "./model";
+import "./directory-odds.css";
 
 export function Shell({
   children,
   eyebrow,
-  title = "ELEPHANT+",
+  phase,
   actions,
   wide = false,
 }: {
   children: ReactNode;
   eyebrow?: string;
-  title?: string;
+  phase?: string;
   actions?: ReactNode;
   wide?: boolean;
 }) {
   return (
     <div className="app-shell">
       <header className="brand-bar">
-        <div className="brand-lockup">
-          <span className="brand-mark" aria-hidden="true">E+</span>
-          <div>
-            {eyebrow && <p className="eyebrow">{eyebrow}</p>}
-            <h1>{title}</h1>
-          </div>
+        <div className="toolbar-brand">
+          <WhiteElephantMark label={eyebrow ? `ELEPHANT+ · ${eyebrow}` : "ELEPHANT+"} />
+          {phase && <RoundHeading phase={phase} compact />}
         </div>
         {actions && <div className="header-actions">{actions}</div>}
       </header>
       <main className={wide ? "page page--wide" : "page"}>{children}</main>
+    </div>
+  );
+}
+
+export function WhiteElephantMark({ label = "ELEPHANT+" }: { label?: string }) {
+  return <img className="brand-mark" src={elephantMark} alt={label} width={30} height={30} />;
+}
+
+const roundLabels: Record<string, [name: string, description?: string]> = {
+  lobby: ["Lobby"],
+  opening: ["Round 1", "Opening"],
+  round2: ["Round 2", "Token trades"],
+  round3: ["Round 3", "Locking and pool"],
+  reveal: ["Reveal and settlement"],
+  finished: ["Game over"],
+};
+
+export function RoundHeading({ phase, compact = false }: { phase: string; compact?: boolean }) {
+  const [name, description] = roundLabels[phase.toLowerCase()] ?? [phase.replace(/[_-]+/g, " ")];
+  return (
+    <div className={compact ? "round-heading round-heading--toolbar" : "round-heading"}>
+      <h1>{name}</h1>
+      {description && <span className={compact ? "sr-only" : undefined}>{description}</span>}
     </div>
   );
 }
@@ -76,19 +99,6 @@ export function Notice({ children, tone = "info" }: { children: ReactNode; tone?
 
 export function Busy({ label = "Checking the game…" }: { label?: string }) {
   return <div className="busy"><span className="spinner" aria-hidden="true" /> <span>{label}</span></div>;
-}
-
-export function PhaseBadge({ phase }: { phase: string }) {
-  const names: Record<string, string> = {
-    lobby: "Lobby",
-    opening: "Round 1 · Opening",
-    round2: "Round 2 · Token trades",
-    round3: "Round 3 · Locking and pool",
-    reveal: "Reveal and settlement",
-    finished: "Finished",
-  };
-  const label = names[phase] ?? phase.replace(/[_-]+/g, " ");
-  return <span className={`phase-badge phase-badge--${phase.toLowerCase()}`}>{label}</span>;
 }
 
 function PhotoImage({ src, className, fallback }: { src?: string; className?: string; fallback?: ReactNode }) {
@@ -157,27 +167,152 @@ function odds(value?: number): string {
   return value === undefined ? "—" : `${value.toFixed(1)}%`;
 }
 
-function GiftSwapOdds({ gift, compact }: { gift: GiftView; compact?: boolean }) {
-  const defense = gift.defensiveLockOdds;
-  const take = gift.takeLockOdds;
-  if (defense === undefined && take === undefined && !gift.defensiveOfferPending) return null;
+export function giftsForPhase(gifts: GiftView[], phase?: string): GiftView[] {
+  if (!phase) return gifts;
+  const normalized = phase.toLowerCase();
+  const boxesArePublic = normalized.includes("round3")
+    || normalized.includes("reveal")
+    || normalized.includes("settlement")
+    || normalized.includes("finished");
+  return boxesArePublic ? gifts : gifts.filter((gift) => !gift.isBox);
+}
+
+function giftIsAvailable(gift: GiftView): boolean {
+  if (gift.unavailableReason) return false;
+  const state = gift.state.toLowerCase();
+  return !(
+    /\blocked\b/.test(state)
+    || state.includes("shielded")
+    || state.includes("wrapped")
+    || state.includes("unavailable")
+    || state.includes("out of trading")
+  );
+}
+
+function giftUnavailableReason(gift: GiftView): string | undefined {
+  if (/shield/i.test(gift.state)) return "Shielded until another player passes.";
+  if (gift.unavailableReason) return gift.unavailableReason;
+  if (/\blocked\b/i.test(gift.state)) return "This gift is locked.";
+  return undefined;
+}
+
+function LockOddsExplanation({ gift }: { gift?: GiftView }) {
+  if (gift?.holderKind === "host") {
+    return (
+      <>
+        <p>A host trade has no defensive lock or take lock roll. Taking from the host ends the turn.</p>
+        <p>An ordinary gift on the host table keeps its stored lock odds for later, if it returns to a player.</p>
+      </>
+    );
+  }
   return (
-    <div className="gift-row__odds">
-      {gift.defensiveOfferPending ? (
-        <span>Defensive lock offered. The holder chooses <b>Lock</b> or <b>Allow swap</b>.</span>
-      ) : defense !== undefined && (
-        <span>
-          <span><b>{odds(defense)}</b> defensive lock offer</span>
-          {!compact && defense > 0 && <small>{odds(100 - defense)} no offer · swap goes through</small>}
-        </span>
+    <>
+      <p><b>Lock Odds</b> is the gift’s current chance of producing a defensive lock offer when an eligible player tries to take it.</p>
+      <p><b>Defensive Lock</b> shows that offer chance for the current target. If offered, the holder chooses <b>Lock</b> or <b>Allow swap</b>.</p>
+      <p><b>Take Lock</b> is the chance the gift automatically locks with the taker after a completed swap. It applies only if the swap goes through.</p>
+      <p>Read each percentage separately.</p>
+    </>
+  );
+}
+
+function GiftSwapOdds({ gift, showInfo, unavailableReason }: { gift: GiftView; showInfo: boolean; unavailableReason?: string }) {
+  if (gift.isBox) return null;
+  const defense = gift.defensiveOfferPending ? undefined : gift.defensiveLockOdds;
+  const current = gift.defensiveOfferPending || defense !== undefined || gift.holderKind === "host"
+    ? undefined
+    : gift.lockOdds;
+  const take = gift.takeLockOdds;
+  if (defense === undefined && current === undefined && take === undefined && !gift.defensiveOfferPending) return null;
+  return (
+    <div className="gift-row__odds directory-odds" aria-label={`Lock odds for ${gift.name}`}>
+      {gift.defensiveOfferPending && (
+        <strong className="directory-odds__outcome">Defensive lock offered. {gift.holderName} chooses Lock or Allow swap.</strong>
       )}
-      {take !== undefined && (
-        <span>
-          <span><b>{odds(take)}</b> take lock <small>if the swap goes through</small></span>
-          {!compact && !gift.isBox && <small>{odds(100 - take)} stays unlocked if the swap goes through</small>}
-        </span>
-      )}
-      {!compact && take !== undefined && gift.holderKind === "host" && <small>Taking this gift ends the turn.</small>}
+      <div className="directory-odds__line">
+        {current !== undefined && (
+          <span className="directory-odds__metric"><b>{odds(current)}</b> Lock Odds</span>
+        )}
+        {defense !== undefined && (
+          <span className="directory-odds__metric"><b>{odds(defense)}</b> Defensive Lock</span>
+        )}
+        {defense !== undefined && take !== undefined && <span className="directory-odds__separator" aria-hidden="true">|</span>}
+        {take !== undefined && (
+          <span className="directory-odds__metric"><b>{odds(take)}</b> Take Lock</span>
+        )}
+        {showInfo && (
+          <InfoButton label={`Explain lock odds for ${gift.name}`} title="How lock odds work">
+            <LockOddsExplanation gift={gift} />
+            {unavailableReason && <p><b>Availability now:</b> {unavailableReason}</p>}
+          </InfoButton>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function normalizedDrawStatus(player: PlayerView): string {
+  return (player.drawStatus ?? player.passStatus ?? player.status).toLowerCase();
+}
+
+export function playerIsEligibleForDraw(player: PlayerView): boolean {
+  const status = normalizedDrawStatus(player);
+  return status === "awaiting-draw" || status.includes("awaiting") || status.includes("pending");
+}
+
+export function currentDrawOddsPercent(player: PlayerView, players: PlayerView[]): number | undefined {
+  if (!playerIsEligibleForDraw(player) || player.drawWeight === undefined) return undefined;
+  const total = players.reduce((sum, candidate) => (
+    playerIsEligibleForDraw(candidate) && candidate.drawWeight !== undefined
+      ? sum + Math.max(0, candidate.drawWeight)
+      : sum
+  ), 0);
+  return total > 0 ? Math.max(0, player.drawWeight) / total * 100 : undefined;
+}
+
+function drawStatusLabel(player: PlayerView): string {
+  const status = normalizedDrawStatus(player);
+  if (player.scheduledNow || status === "current-scheduled-turn") return "Current scheduled turn";
+  if (status === "locked" || status === "out-of-draw" || player.status.toLowerCase() === "locked") return "Out of the draw";
+  if (playerIsEligibleForDraw(player)) return "Awaiting draw";
+  if (status === "already-drawn-this-pass" || status.includes("eligible-again-next-pass") || status.includes("next-pass")) {
+    return "Already drawn this pass";
+  }
+  return player.passStatus?.replaceAll("-", " ") ?? player.status;
+}
+
+function PlayerDrawOdds({
+  player,
+  drawRoster,
+  showWeight,
+}: {
+  player: PlayerView;
+  drawRoster: PlayerView[];
+  showWeight: boolean;
+}) {
+  const share = currentDrawOddsPercent(player, drawRoster);
+  const eligibleCount = drawRoster.filter(playerIsEligibleForDraw).length;
+  const eligible = playerIsEligibleForDraw(player);
+  const displayedShare = share === undefined ? (eligible ? undefined : 0) : share;
+  const status = drawStatusLabel(player);
+  return (
+    <div className="player-row__draw directory-odds" aria-label={`Draw odds for ${player.name}`}>
+      <div className="directory-odds__line">
+        <span className="directory-odds__metric"><b>{odds(displayedShare)}</b> Draw Odds</span>
+        {showWeight && player.drawWeight !== undefined && (
+          <>
+            <span className="directory-odds__separator" aria-hidden="true">|</span>
+            <span className="directory-odds__metric"><b>{player.drawWeight.toFixed(2)}×</b> Weight</span>
+          </>
+        )}
+        <InfoButton label={`Explain draw odds for ${player.name}`} title="How draw odds work">
+          <p><b>Draw Odds</b> is {player.name}’s share of all eligible draw weights at the last check. Only players marked <b>Awaiting draw</b> are included.</p>
+          <p>Weight starts at 1× and rises with active-game waiting time since that player’s last completed Round 3 decision. Paused time does not count.</p>
+          <p><b>{player.name} at the last check:</b> {player.drawWeight === undefined ? "No active draw weight." : `${player.drawWeight.toFixed(2)}× weight.`} {eligible && player.drawRank ? `Rank ${player.drawRank} of ${eligibleCount} eligible.` : status}</p>
+          {status === "Already drawn this pass" && <p>{player.name} can be drawn again next pass if still trading.</p>}
+          <p>Odds can change before the current chain ends. The host then draws randomly using the updated weights.</p>
+        </InfoButton>
+      </div>
+      <span className="directory-odds__status">{status}</span>
     </div>
   );
 }
@@ -188,20 +323,38 @@ export function GiftRows({
   selected,
   onSelect,
   onHolderSelect,
+  phase,
 }: {
   gifts: GiftView[];
   selectable?: boolean;
   selected?: string;
   onSelect?: (gift: GiftView) => void;
   onHolderSelect?: (gift: GiftView) => void;
+  phase?: string;
 }) {
+  const visibleGifts = giftsForPhase(gifts, phase);
+  const hasLockOdds = visibleGifts.some((gift) => !gift.isBox && (
+    gift.lockOdds !== undefined || gift.defensiveLockOdds !== undefined || gift.takeLockOdds !== undefined
+  ));
   return (
     <div className="data-list">
-      {!selectable && gifts.some((gift) => !gift.defensiveOfferPending && (gift.defensiveLockOdds ?? 0) > 0) && (
-        <p className="gift-odds-guide">On a defensive lock offer, the holder chooses Lock or Allow swap.</p>
+      {selectable && hasLockOdds && (
+        <div className="directory-odds-guide">
+          <span>Lock odds for this decision</span>
+          <InfoButton label="Explain lock odds" title="How lock odds work"><LockOddsExplanation /></InfoButton>
+        </div>
       )}
-      {gifts.map((gift) => {
+      {visibleGifts.map((gift) => {
         const rowClass = gift.photoUrl ? "gift-row gift-row--with-photo" : "gift-row";
+        const available = giftIsAvailable(gift);
+        const shielded = /shield/i.test(gift.state);
+        const unavailableReason = available ? undefined : giftUnavailableReason(gift);
+        const hasOdds = !gift.isBox && (
+          gift.lockOdds !== undefined
+          || gift.defensiveLockOdds !== undefined
+          || gift.takeLockOdds !== undefined
+          || gift.defensiveOfferPending
+        );
         const contents = (
           <>
             <div className="gift-row__name">
@@ -211,15 +364,21 @@ export function GiftRows({
                 : <span>{gift.holderName}</span>}
             </div>
             <div className="gift-row__state">
-              <span className={`status-chip ${/lock/i.test(gift.state) ? "status-chip--locked" : ""}`}>{gift.state}</span>
-              {gift.isBox && !/always unlocked/i.test(gift.state) ? (
-                <span className="odds-label">Always unlocked</span>
-              ) : !gift.isBox && gift.holderKind !== "host" && gift.lockOdds !== undefined && (
-                <span className="odds-label"><b>{odds(gift.lockOdds)}</b> lock odds</span>
+              <span className={`status-chip ${available ? "status-chip--available" : "status-chip--unavailable"}`}>
+                {available ? "Available" : "Unavailable"}
+              </span>
+              {shielded && (
+                <span className="gift-shield" role="img" aria-label={unavailableReason ?? "Shielded"} title={unavailableReason ?? "Shielded"}>🛡️</span>
               )}
+              {!selectable && !available && !shielded && !hasOdds && unavailableReason && (
+                <InfoButton label={`Explain why ${gift.name} is unavailable`} title={`${gift.name} is unavailable`}>
+                  <p>{unavailableReason}</p>
+                </InfoButton>
+              )}
+              {gift.isBox && <span className="gift-state-detail">Always unlocked</span>}
             </div>
-            <GiftSwapOdds gift={gift} compact={selectable} />
-            {gift.unavailableReason && <p className="unavailable">Unavailable: {gift.unavailableReason}</p>}
+            <GiftSwapOdds gift={gift} showInfo={!selectable} unavailableReason={unavailableReason} />
+            {selectable && unavailableReason && <p className="unavailable">Unavailable: {unavailableReason}</p>}
           </>
         );
         return selectable ? (
@@ -233,18 +392,22 @@ export function GiftRows({
           ><PhotoImage className="gift-thumbnail" src={gift.photoUrl} />{contents}</button>
         ) : <div className={rowClass} key={gift.id || gift.name}><PhotoImage className="gift-thumbnail" src={gift.photoUrl} />{contents}</div>;
       })}
-      {!gifts.length && <p className="empty-copy">No gifts match this search.</p>}
+      {!visibleGifts.length && <p className="empty-copy">No gifts match this search.</p>}
     </div>
   );
 }
 
 export function PlayerRows({
   players,
+  drawRoster = players,
+  showDrawWeight = false,
   ownPlayerId,
   phase,
   onGiftSelect,
 }: {
   players: PlayerView[];
+  drawRoster?: PlayerView[];
+  showDrawWeight?: boolean;
   ownPlayerId?: string;
   phase: string;
   onGiftSelect?: (player: PlayerView) => void;
@@ -265,10 +428,7 @@ export function PlayerRows({
             <SwapTokens count={player.tokens ?? 0} />
           )}
           {phase.toLowerCase().includes("round3") && (
-            <>
-              <div className="stat"><span>Draw weight</span><b>{player.drawWeight === undefined ? "—" : `${player.drawWeight.toFixed(2)}×${player.drawRank ? ` · #${player.drawRank}` : ""}`}</b></div>
-              <div className="stat"><span>Pass status</span><b>{player.passStatus ?? player.status}</b></div>
-            </>
+            <PlayerDrawOdds player={player} drawRoster={drawRoster} showWeight={showDrawWeight} />
           )}
           {player.decidingNow && <span className="status-chip status-chip--active">Deciding now</span>}
           {player.scheduledNow && <span className="status-chip">Current scheduled turn</span>}
@@ -320,7 +480,7 @@ export function RefreshStatus({
   return (
     <div className="refresh-status">
       <span>{lastChecked ? `Last checked ${formatAge(Date.now() - lastChecked)}` : "Not checked yet"}</span>
-      <button className="button button--quiet" type="button" onClick={onRefresh} disabled={refreshing}>
+      <button className="refresh-button" type="button" onClick={onRefresh} disabled={refreshing}>
         {refreshing ? "Refreshing…" : "Refresh"}
       </button>
     </div>
