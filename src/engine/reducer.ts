@@ -330,7 +330,7 @@ function offerRound2Decision(work: Work): void {
 function beginRound2ScheduledTurn(work: Work): void {
   const round2 = work.state.round2!;
   if (round2.cursor >= round2.order.length) {
-    enterRound3(work);
+    completeRound2(work);
     return;
   }
   const scheduledPlayerId = round2.order[round2.cursor]!;
@@ -478,15 +478,40 @@ function round2Pass(work: Work): void {
   endRound2Turn(work);
 }
 
+function completeRound2(work: Work): void {
+  const round2 = work.state.round2!;
+  invariant(work.state.phase === "round2", "WRONG_PHASE", "Round 2 is not active.");
+  invariant(round2.cursor >= round2.order.length && !round2.turn, "ROUND_2_INCOMPLETE", "Finish every Round 2 turn before continuing.");
+  if (round2.completedAt) return;
+  if (round2.shieldGiftId) {
+    emit(work, "SHIELD_CLEARED", { giftId: round2.shieldGiftId }, { affectedGiftIds: [round2.shieldGiftId] });
+    delete round2.shieldGiftId;
+  }
+  round2.completedAt = work.now;
+  emit(work, "ROUND_2_COMPLETED", {
+    completedAt: work.now,
+    tokenBalances: Object.fromEntries(work.state.playerOrder.map(id => [id, work.state.players[id]!.tokens])),
+  });
+}
+
+function startRound3(work: Work): void {
+  invariant(work.state.phase === "round2" && work.state.round2, "WRONG_PHASE", "Round 3 can start only after Round 2.");
+  invariant(
+    work.state.round2.cursor >= work.state.round2.order.length && !work.state.round2.turn,
+    "ROUND_2_INCOMPLETE",
+    "Finish every Round 2 turn before starting Round 3.",
+  );
+  // A persisted state created during rollout may be at the completed cursor
+  // without the new timestamp. Normalize it through the same public event.
+  completeRound2(work);
+  enterRound3(work);
+}
+
 function enterRound3(work: Work): void {
   const ordinary = Object.values(work.state.gifts).filter((gift): gift is OrdinaryGiftState => gift.kind === "ordinary");
   const counts = Object.fromEntries(ordinary.map(gift => [gift.id, gift.round2]));
   const parameters = calculateLockParameters(work.state.playerOrder.length, counts);
   for (const gift of ordinary) gift.lock = { ...parameters[gift.id]!, locked: false };
-  if (work.state.round2?.shieldGiftId) {
-    emit(work, "SHIELD_CLEARED", { giftId: work.state.round2.shieldGiftId }, { affectedGiftIds: [work.state.round2.shieldGiftId] });
-    delete work.state.round2.shieldGiftId;
-  }
   const slotsByPlayer: GameState["pool"]["slotsByPlayer"] = {};
   for (const playerId of work.state.playerOrder) {
     const player = work.state.players[playerId]!;
@@ -1159,6 +1184,7 @@ export function applyGameCommand(state: GameState, command: GameCommand, context
     case "START_ROUND_2": startRound2(work); break;
     case "ROUND_2_SWAP": round2Swap(work, command.targetGiftId); break;
     case "ROUND_2_PASS": round2Pass(work); break;
+    case "START_ROUND_3": startRound3(work); break;
     case "DRAW_ROUND_3": drawRound3(work); break;
     case "ROUND_3_TAKE": round3Take(work, command); break;
     case "RESOLVE_DEFENSE": resolveDefense(work, command.choice); break;

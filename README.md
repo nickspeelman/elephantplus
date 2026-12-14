@@ -130,11 +130,13 @@ npm run build
 2. Open the room board and move it to the extended display.
 3. Join test seats from phone-sized windows; names and pronouns are required.
 4. Start Round 1, call each opener, choose a wrapped slot, and record its gift name.
-5. Start Round 2 and record **Swap** or **Pass** through every chain.
-6. In Round 3, use **Draw next**, **Take**, **Pass and lock**, **Pass and play**, **Lock**, and **Allow swap**. Player phones manage only their own pool slots, photos, and feedback.
+5. When all gifts are opened, all three screens show **Round 2**. Click **Begin Round 2**, then record **Swap** or **Pass** through every chain.
+6. When Round 2 ends, click **Begin Round 3** on its divider to open the pool and start the draw clock. Use **Draw next**, **Take**, **Pass and lock**, **Pass and play**, **Lock**, and **Allow swap**. Player phones manage their own pool slots, photos, and feedback.
 7. Reveal the boxes, record the host-prize choice or fallback, finish, and download the host-only JSON export.
 
 The console always keeps scheduled player, current decision-maker, and next eligible draw separate. Reopening it reloads the stored prompt; committed rolls are never generated in the browser or rerolled on refresh.
+
+Use **Close and open new game** and type `New Game` to start another lobby. The host can export the closed game’s history from the new lobby. The room board follows the new lobby, and guests use its new join code.
 
 ## Privacy and operational notes
 

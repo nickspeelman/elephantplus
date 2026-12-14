@@ -169,10 +169,19 @@ for (let index = 0; index < playerNames.length; index += 1) {
   assert(wrapped, "wrapped gift remains for opener");
   await hostCommand("CONFIRM_OPENING", { giftId: wrapped.id, revealedName: ["Lamp", "Puzzle", "Blanket"][index] ?? `Wrapped surprise ${index + 1}` });
 }
+assert(hostEnvelope.publicBoard.roundDivider?.nextRound === 2, "Round 2 divider follows the last opening");
 await hostCommand("START_ROUND_2");
-while (hostEnvelope.snapshot.game.phase === "round2") await hostCommand("ROUND_2_PASS");
-assert(hostEnvelope.snapshot.game.phase === "round3", "full opening and Round 2 reached Round 3");
-checks.push("opening and Round 2");
+while (hostEnvelope.snapshot.game.phase === "round2" && !hostEnvelope.publicBoard.roundDivider) await hostCommand("ROUND_2_PASS");
+assert(hostEnvelope.publicBoard.roundDivider?.nextRound === 3, "Round 3 divider follows the last Round 2 chain");
+const waitingPlayer = (await players[0].client.request(`/api/player/games/${gameCode}/snapshot`)).body.snapshot;
+assert(waitingPlayer.publicBoard.roundDivider?.nextRound === 3 && waitingPlayer.pool.open === false, "the divider is public and the pool waits for the host");
+await host.request(`/api/host/games/${gameId}/commands`, {
+  json: { commandId: commandId("premature-draw"), expectedGameVersion: hostEnvelope.snapshot.game.version, type: "DRAW_ROUND_3" },
+  expectStatus: 422,
+});
+await hostCommand("START_ROUND_3");
+assert(hostEnvelope.snapshot.game.phase === "round3" && !hostEnvelope.publicBoard.roundDivider, "Begin Round 3 dismisses the divider");
+checks.push("opening, Round 2, and host-controlled round dividers");
 
 await hostCommand("DRAW_ROUND_3");
 const hostVersionBeforePick = hostEnvelope.snapshot.game.version;
@@ -263,5 +272,33 @@ const replayed = await replayExport(exported);
 assert(replayed.eventCount === exported.events.length && replayed.poolMatches, "downloaded history reconstructs game and pool results");
 checks.push(`event replay (${replayed.eventCount} events)`);
 checks.push("late bet, reveal, feedback, export, settlement");
+
+const archiveLobby = (await host.request("/api/host/games", { json: { commandId: commandId("archive-fixture") } })).body.snapshot.game;
+const archiveGuest = new Client();
+await archiveGuest.request(`/api/player/games/${archiveLobby.code}/join`, {
+  json: { commandId: commandId("archive-guest"), joinNonce: randomUUID(), name: "Archive guest", pronouns: "they/them" },
+  csrf: false,
+});
+const archivePath = `/api/host/games/${archiveLobby.id}/close-and-new`;
+const archiveBody = { commandId: commandId("archive-and-new"), confirmation: "New Game" };
+await archiveGuest.request(archivePath, { json: archiveBody, expectStatus: 401 });
+await host.request(archivePath, { json: { ...archiveBody, confirmation: "new game" }, expectStatus: 422 });
+const replacements = await Promise.all([host.request(archivePath, { json: archiveBody }), host.request(archivePath, { json: archiveBody })]);
+const replacement = replacements[0].body.snapshot.game;
+assert(replacement.phase === "lobby" && replacement.id !== archiveLobby.id && replacement.code !== archiveLobby.code, "close creates a distinct empty lobby");
+assert(replacements[1].body.snapshot.game.id === replacement.id, "concurrent retries return one replacement game");
+await host.request(archivePath, { json: { ...archiveBody, commandId: commandId("already-archived") }, expectStatus: 409 });
+const oldPlayer = (await archiveGuest.request(`/api/player/games/${archiveLobby.code}/snapshot`)).body.snapshot;
+assert(oldPlayer.publicBoard.archived === true && !JSON.stringify(oldPlayer).includes(replacement.code), "old phones see the closure and keep their existing seat");
+const lateJoin = await new Client().request(`/api/player/games/${archiveLobby.code}/join`, {
+  json: { commandId: commandId("after-archive"), joinNonce: randomUUID(), name: "Late guest", pronouns: "she/her" },
+  csrf: false,
+  expectStatus: 409,
+});
+assert(lateJoin.body.code === "game_archived", "the closed lobby rejects new joins");
+const archivedHistory = (await host.request(`/api/host/games/${archiveLobby.id}/export`)).body;
+assert(archivedHistory.events.filter((event) => event.type === "GAME_ARCHIVED").length === 1 && !archivedHistory.settlement, "the archived export records one closure without a settlement");
+assert((await replayExport(archivedHistory)).eventCount === archivedHistory.events.length, "the archived history can still be replayed");
+checks.push("typed confirmation, concurrent replacement retries, and archived history");
 
 console.log(`ELEPHANT+ live API smoke passed: ${checks.join("; ")}.`);

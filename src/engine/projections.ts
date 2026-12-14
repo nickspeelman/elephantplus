@@ -1,4 +1,4 @@
-import type { BoxColor, GameState, PlayerId, PoolSlot } from "../shared/domain";
+import type { BoxColor, GameState, PlayerId, PoolSlot, RoundDividerProjection } from "../shared/domain";
 import { initiativeWeight } from "./math";
 import { giftOfPlayer, giftInHostSlot } from "./state";
 
@@ -28,6 +28,43 @@ export function poolFavoritePlayerIds(state: GameState): PlayerId[] {
   const maximum = Math.max(0, ...counts.values());
   if (maximum === 0) return [];
   return [...counts.entries()].filter(([, count]) => count === maximum).map(([id]) => id).sort();
+}
+
+/**
+ * Derives presentation-only round dividers from authoritative completion
+ * state. It intentionally also recognizes a rollout-era completed Round 2
+ * cursor that has no completedAt timestamp yet.
+ */
+export function roundDividerForState(state: GameState): RoundDividerProjection | undefined {
+  if (
+    state.phase === "opening"
+    && state.opening
+    && state.opening.cursor >= state.opening.order.length
+    && !state.opening.called
+  ) {
+    return {
+      completedRound: 1,
+      nextRound: 2,
+      title: "Round 1 complete",
+      message: "All gifts are open. The host will begin Round 2 when the room is ready.",
+      hostAction: "START_ROUND_2",
+    };
+  }
+  if (
+    state.phase === "round2"
+    && state.round2
+    && state.round2.cursor >= state.round2.order.length
+    && !state.round2.turn
+  ) {
+    return {
+      completedRound: 2,
+      nextRound: 3,
+      title: "Round 2 complete",
+      message: "Trading pauses here. The host will begin Round 3 and open the zonk pool when the room is ready.",
+      hostAction: "START_ROUND_3",
+    };
+  }
+  return undefined;
 }
 
 export function getPublicProjection(state: GameState, asOf = new Date().toISOString()): Record<string, unknown> {
@@ -106,6 +143,7 @@ export function getPublicProjection(state: GameState, asOf = new Date().toISOStr
     phase: state.phase,
     paused: Boolean(state.pausedAt),
     rosterFrozen: state.rosterFrozen,
+    roundDivider: roundDividerForState(state),
     players,
     gifts,
     opening: state.opening ? {
@@ -120,6 +158,7 @@ export function getPublicProjection(state: GameState, asOf = new Date().toISOStr
       decidingPlayerId: state.round2.turn?.actorId,
       nextScheduledPlayerId: state.round2.order[state.round2.cursor + 1],
       shieldGiftId: state.round2.shieldGiftId,
+      completedAt: state.round2.completedAt,
     } : undefined,
     round3: round3 ? {
       cycle: round3.cycle,
@@ -170,6 +209,7 @@ export function getPlayerProjection(
 }
 
 export function getHostProjection(state: GameState, asOf = new Date().toISOString()): Record<string, unknown> {
+  const roundDivider = roundDividerForState(state);
   const openingPlayerId = state.opening?.called?.playerId ?? state.opening?.order[state.opening.cursor];
   const round2Decision = state.round2?.turn?.decision;
   const round3Turn = state.round3?.turn;
@@ -178,7 +218,12 @@ export function getHostProjection(state: GameState, asOf = new Date().toISOStrin
     ?? round2Decision?.actorId
     ?? openingPlayerId;
   const callOn = callOnId ? state.players[callOnId] : undefined;
-  const hostPrompt = round3Turn?.pendingDefense
+  const hostPrompt = roundDivider
+    ? {
+        kind: "round-divider",
+        ...roundDivider,
+      }
+    : round3Turn?.pendingDefense
     ? {
         kind: "defense",
         callOnPlayerId: callOnId,

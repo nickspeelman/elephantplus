@@ -550,6 +550,7 @@ function applyReplayEvent(
     case "DECISION_OFFERED":
     case "ROUND_2_TURN_STARTED":
     case "ROUND_2_TURN_ENDED":
+    case "ROUND_2_COMPLETED":
     case "ROUND_2_ORDER_DRAWN":
     case "ROUND_3_TURN_ENDED_RECORDED":
     case "TAKE_ATTEMPTED":
@@ -682,6 +683,15 @@ export function assertGameInvariants(state: GameState): void {
       "INVARIANT_ROUND2_SCHEDULE",
       "The Round 2 scheduled player must remain at the public cursor for the whole chain.",
     );
+  }
+
+  if (state.phase === "round2" && state.round2?.completedAt) {
+    invariant(
+      state.round2.cursor >= state.round2.order.length && !state.round2.turn,
+      "INVARIANT_ROUND2_COMPLETION",
+      "A completed Round 2 cannot have another scheduled turn.",
+    );
+    invariant(!state.round3 && state.pool.status === "closed", "INVARIANT_ROUND2_GATE", "Round 3 state and pool betting begin only after the host starts Round 3.");
   }
 
   if (state.round3?.turn) {

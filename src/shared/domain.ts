@@ -114,8 +114,18 @@ export interface Round2Turn {
 export interface Round2State {
   order: PlayerId[];
   cursor: number;
+  /** Recorded when the last Round 2 chain ends, before the host begins Round 3. */
+  completedAt?: string;
   shieldGiftId?: GiftId;
   turn?: Round2Turn;
+}
+
+export interface RoundDividerProjection {
+  completedRound: 1 | 2;
+  nextRound: 2 | 3;
+  title: string;
+  message: string;
+  hostAction: "START_ROUND_2" | "START_ROUND_3";
 }
 
 export type TargetRef =
@@ -277,6 +287,7 @@ export type GameCommand =
   | { type: "START_ROUND_2"; commandId: CommandId; expectedVersion: number }
   | { type: "ROUND_2_SWAP"; commandId: CommandId; expectedVersion: number; targetGiftId: GiftId }
   | { type: "ROUND_2_PASS"; commandId: CommandId; expectedVersion: number }
+  | { type: "START_ROUND_3"; commandId: CommandId; expectedVersion: number }
   | { type: "DRAW_ROUND_3"; commandId: CommandId; expectedVersion: number }
   | { type: "ROUND_3_TAKE"; commandId: CommandId; expectedVersion: number; target: { kind: "player"; playerId: PlayerId } | { kind: "host"; slotId: HostSlotId } }
   | { type: "RESOLVE_DEFENSE"; commandId: CommandId; expectedVersion: number; choice: "lock" | "allow" }
