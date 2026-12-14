@@ -75,10 +75,15 @@ export function hostControls(state: GameState): Record<string, unknown> {
     prompt = "The game is paused. Resume when the room is ready.";
     legalActions = ["RESUME_GAME"];
   } else if (state.phase === "lobby") {
-    prompt = state.playerOrder.length
-      ? `Confirm the ${state.playerOrder.length}-player roster, then start Round 1.`
-      : "Invite players with the join link.";
-    legalActions = state.playerOrder.length > 0 ? ["START_OPENING"] : [];
+    if (!state.boxContents) {
+      prompt = "Record which Mystery Box contains the zonk before starting Round 1.";
+      legalActions = ["SET_BOX_ASSIGNMENT"];
+    } else {
+      prompt = state.playerOrder.length
+        ? `Confirm the ${state.playerOrder.length}-player roster, then start Round 1.`
+        : "Invite players with the join link.";
+      legalActions = ["SET_BOX_ASSIGNMENT", ...(state.playerOrder.length > 0 ? ["START_OPENING"] : [])];
+    }
   } else if (state.phase === "opening" && state.opening) {
     const playerId = state.opening.order[state.opening.cursor];
     decisionPlayerId = playerId;
@@ -167,7 +172,14 @@ export function hostControls(state: GameState): Record<string, unknown> {
   }
 
   if (!state.pausedAt && !["lobby", "finished"].includes(state.phase)) legalActions.push("PAUSE_GAME");
-  return { prompt, decisionPlayerId, legalActions, legalTargets, pendingDefense };
+  return {
+    prompt,
+    decisionPlayerId,
+    legalActions,
+    legalTargets,
+    pendingDefense,
+    boxSetupAssigned: Boolean(state.boxContents),
+  };
 }
 
 function augmentPublic(state: GameState, asOf: string, joinUrl?: string): Record<string, unknown> {
@@ -273,7 +285,9 @@ function augmentPublic(state: GameState, asOf: string, joinUrl?: string): Record
       scheduledPlayerId,
       nextScheduledPlayerId: order[cursor + 1],
     },
-    prompt: controls.prompt,
+    prompt: state.phase === "lobby"
+      ? "Waiting for the host to start Round 1."
+      : controls.prompt,
     decisionPlayerId: controls.decisionPlayerId,
     scheduledPlayerId,
     joinUrl,

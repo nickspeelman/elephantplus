@@ -139,7 +139,38 @@ async function hostCommand(type, payload = {}, fixedCommandId) {
   return { body, envelope: hostEnvelope };
 }
 
+const boxSetupPath = `/api/host/games/${gameId}/box-setup`;
+const commandPath = `/api/host/games/${gameId}/commands`;
+const unopenedSetup = await host.request(boxSetupPath, { method: "POST" });
+assert(unopenedSetup.body.assigned === false, "new lobby has no random box assignment");
+await players[0].client.request(boxSetupPath, { method: "POST", expectStatus: 401 });
+await host.request(boxSetupPath, { method: "POST", csrfValue: "wrong-token", expectStatus: 403 });
+const blockedOpening = await host.request(commandPath, {
+  json: { commandId: commandId("unassigned-opening"), expectedGameVersion: hostEnvelope.snapshot.game.version, type: "START_OPENING", payload: {} },
+  expectStatus: 422,
+});
+assert(blockedOpening.body.code === "box_assignment_required", "the roster cannot freeze without a box assignment");
+await hostCommand("SET_BOX_ASSIGNMENT", { zonkColor: "blue" });
+const assignment = await hostCommand("SET_BOX_ASSIGNMENT", { zonkColor: "red" });
+assert(assignment.envelope.snapshot.host.boxSetupAssigned === true, "host snapshot confirms setup is complete");
+assert(!("boxSetupAssigned" in assignment.envelope.publicBoard), "setup status is private to the host");
+assert(!("boxContents" in assignment.envelope.snapshot), "normal host snapshots omit concealed contents");
+for (const eventBatch of [assignment.envelope.publicEvents, assignment.envelope.snapshot.recentEvents]) {
+  assert(!eventBatch?.some((event) => event.type === "BOX_ASSIGNMENT_SET"), "normal host responses omit concealed assignment events");
+}
+const assignedSetup = await host.request(boxSetupPath, { method: "POST" });
+assert(assignedSetup.body.contents.red === "zonk" && assignedSetup.body.contents.blue === "good", "private setup returns the latest manual assignment");
+const playerWithAssignment = (await players[0].client.request(`/api/player/games/${gameCode}/snapshot`)).body;
+assert(!("boxSetupAssigned" in playerWithAssignment.snapshot), "player snapshots omit setup status");
+assert(!JSON.stringify(playerWithAssignment).includes('"red":"zonk"'), "player snapshots omit the color of the zonk");
+
 await hostCommand("START_OPENING");
+const frozenSetup = await host.request(commandPath, {
+  json: { commandId: commandId("frozen-box-assignment"), expectedGameVersion: hostEnvelope.snapshot.game.version, type: "SET_BOX_ASSIGNMENT", payload: { zonkColor: "blue" } },
+  expectStatus: 409,
+});
+assert(frozenSetup.body.code === "box_assignment_closed", "box assignment cannot change after the roster freezes");
+checks.push("manual box assignment, correction, freeze, and privacy");
 const recoveryIssue = (await host.request(`/api/host/games/${gameId}/players/${players[0].id}/recovery-links`, {
   json: { commandId: commandId("recover-link") },
 })).body;
@@ -238,6 +269,8 @@ await players[0].client.request(`/api/player/games/${gameCode}/pool/0`, {
 });
 await host.request(`/api/host/games/${gameId}/export`, { expectStatus: 409 });
 await hostCommand("REVEAL_BOXES");
+const boxResults = hostEnvelope.snapshot.boxContents;
+assert(boxResults.red === "zonk" && boxResults.blue === "good", "reveal uses the saved host assignment");
 const feedback = await players[0].client.request(`/api/player/games/${gameCode}/feedback`, {
   json: {
     commandId: commandId("feedback"),

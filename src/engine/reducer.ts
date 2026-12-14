@@ -128,8 +128,6 @@ export function createGame(input: CreateGameInput, context: EngineContext): Engi
   const now = context.clock.now();
   const redId = context.ids.next("gift-red");
   const blueId = context.ids.next("gift-blue");
-  const assignmentSample = sample(context, "box-assignment");
-  const redIsZonk = assignmentSample < 0.5;
   const state: GameState = {
     gameId: input.gameId,
     code: input.code.trim().toUpperCase(),
@@ -151,21 +149,32 @@ export function createGame(input: CreateGameInput, context: EngineContext): Engi
       [redId]: { kind: "host", slotId: "host-a" },
       [blueId]: { kind: "host", slotId: "host-b" },
     },
-    boxContents: redIsZonk ? { red: "zonk", blue: "good" } : { red: "good", blue: "zonk" },
     pool: { revision: 0, status: "closed", slotsByPlayer: {}, nextSequence: 1 },
   };
   const work: Work = { state, events: [], commandId: input.commandId, principal: { role: "host" }, now, context };
   emit(work, "GAME_CREATED", { gameId: state.gameId, code: state.code, rulesVersion: state.rulesVersion });
-  emit(work, "BOX_ASSIGNMENT_CREATED", {
-    sample: assignmentSample,
+  emit(work, "MYSTERY_BOXES_CREATED", {
     giftIds: { red: redId, blue: blueId },
     initialHostSlots: { "host-a": redId, "host-b": blueId },
-    red: state.boxContents.red,
-    blue: state.boxContents.blue,
   }, { visibility: "secret", affectedGiftIds: [redId, blueId] });
   checkpoint(work);
   assertGameInvariants(state);
   return { state, events: work.events };
+}
+
+function setBoxAssignment(work: Work, zonkColor: BoxColor): void {
+  invariant(work.state.phase === "lobby" && !work.state.rosterFrozen, "BOX_ASSIGNMENT_CLOSED", "Mystery Box setup closes when the roster freezes.");
+  invariant(zonkColor === "red" || zonkColor === "blue", "INVALID_BOX_COLOR", "Choose the red or blue Mystery Box as the zonk.");
+  const previousZonkColor = work.state.boxContents
+    ? work.state.boxContents.red === "zonk" ? "red" : "blue"
+    : undefined;
+  work.state.boxContents = zonkColor === "red"
+    ? { red: "zonk", blue: "good" }
+    : { red: "good", blue: "zonk" };
+  emit(work, "BOX_ASSIGNMENT_SET", { zonkColor, previousZonkColor }, {
+    visibility: "secret",
+    affectedGiftIds: [boxGiftId(work.state, "red"), boxGiftId(work.state, "blue")],
+  });
 }
 
 export function joinPlayer(state: GameState, input: JoinPlayerInput, context: EngineContext): EngineResult {
@@ -212,6 +221,7 @@ export function joinPlayer(state: GameState, input: JoinPlayerInput, context: En
 
 function startOpening(work: Work): void {
   invariant(work.state.phase === "lobby", "WRONG_PHASE", "Opening can start only from the lobby.");
+  invariant(work.state.boxContents, "BOX_ASSIGNMENT_REQUIRED", "Record which Mystery Box contains the zonk before freezing the roster.");
   invariant(work.state.playerOrder.length > 0, "EMPTY_ROSTER", "At least one player must join first.");
   work.state.rosterFrozen = true;
   const wrappedGifts: Array<{ giftId: GiftId; wrappedNumber: number }> = [];
@@ -1090,7 +1100,9 @@ function resumeGame(work: Work): void {
 
 function revealBoxes(work: Work): void {
   invariant(work.state.phase === "reveal" && work.state.settlement && !work.state.settlement.revealed, "WRONG_PHASE", "The boxes are not awaiting reveal.");
-  const zonkColor: BoxColor = work.state.boxContents.red === "zonk" ? "red" : "blue";
+  const boxContents = work.state.boxContents;
+  invariant(boxContents, "BOX_ASSIGNMENT_REQUIRED", "The Mystery Box assignment is unavailable.");
+  const zonkColor: BoxColor = boxContents.red === "zonk" ? "red" : "blue";
   const zonkGift = boxGiftId(work.state, zonkColor);
   const zonkHolder = structuredClone(work.state.holderByGift[zonkGift]) as Holder;
   let poolWinnerId: PlayerId | undefined;
@@ -1121,7 +1133,7 @@ function revealBoxes(work: Work): void {
     noWinnerReason,
   };
   emit(work, "BOXES_REVEALED", {
-    contents: structuredClone(work.state.boxContents),
+    contents: structuredClone(boxContents),
     holders: {
       red: structuredClone(work.state.holderByGift[boxGiftId(work.state, "red")]),
       blue: structuredClone(work.state.holderByGift[boxGiftId(work.state, "blue")]),
@@ -1178,6 +1190,7 @@ export function applyGameCommand(state: GameState, command: GameCommand, context
   };
   if (command.type !== "RESUME_GAME" && command.type !== "PAUSE_GAME" && next.pausedAt) requireHostPlayable(work);
   switch (command.type) {
+    case "SET_BOX_ASSIGNMENT": setBoxAssignment(work, command.zonkColor); break;
     case "START_OPENING": startOpening(work); break;
     case "CALL_OPENING": callOpening(work); break;
     case "CONFIRM_OPENING": confirmOpening(work, command.giftId, command.revealedName); break;

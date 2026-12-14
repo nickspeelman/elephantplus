@@ -64,16 +64,6 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
     host.getByRole("button", { name: "Open room board" }).click(),
   ]);
   await expect(room.getByRole("img", { name: /QR/i })).toBeVisible();
-  const [boxSetup] = await Promise.all([
-    host.waitForResponse((response) => response.url().endsWith("/box-setup")),
-    host.getByRole("button", { name: "Show private box assignment" }).click(),
-  ]);
-  expect(boxSetup.ok()).toBe(true);
-  const boxContents = (await boxSetup.json()).contents;
-  const zonkColor = boxContents.red === "zonk" ? "red" : "blue";
-  await expect(host.getByText("Private box assignment", { exact: true })).toBeVisible();
-  await expect(room.getByText("Private box assignment", { exact: true })).toHaveCount(0);
-  await host.getByRole("button", { name: "Hide box assignment" }).click();
 
   const seats = [["Maya", "she/her"], ["Lee", "they/them"], ["Jo", "he/him"]];
   const phones: Page[] = [];
@@ -94,6 +84,28 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   await phone.reload();
   await expect(phone.getByRole("heading", { name: /You.re in/ })).toBeVisible();
   for (const [name] of seats) await expect(room.getByText(name, { exact: true })).toBeVisible();
+  const startOpening = host.getByRole("button", { name: "Freeze roster & start Round 1" });
+  await expect(startOpening).toBeDisabled();
+  const openSetup = host.getByRole("button", { name: "Open private box setup" });
+  await openSetup.click();
+  const redBox = host.getByRole("radio", { name: "Red box" });
+  const blueBox = host.getByRole("radio", { name: "Blue box" });
+  await expect(redBox).not.toBeChecked();
+  await expect(blueBox).not.toBeChecked();
+  const zonkColor = "blue";
+  await blueBox.check();
+  await expect(startOpening).toBeDisabled();
+  await answer(host, "Save box assignment");
+  await expect(startOpening).toBeEnabled();
+  await expect(host.getByText("Red: Good prize", { exact: true })).toBeVisible();
+  await expect(host.getByText("Blue: Zonk", { exact: true })).toBeVisible();
+  for (const page of [phone, room]) await expect(page.getByText("Blue: Zonk", { exact: true })).toHaveCount(0);
+  await host.getByRole("button", { name: "Hide box setup" }).click();
+  await host.reload();
+  await expect(host.getByText("Blue: Zonk", { exact: true })).toHaveCount(0);
+  await openSetup.click();
+  await expect(blueBox).toBeChecked();
+  await host.getByRole("button", { name: "Hide box setup" }).click();
   const sampleImage = await phone.evaluate(() => {
     const canvas = document.createElement("canvas");
     canvas.width = 480;
@@ -340,6 +352,8 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   }
   expect(state.snapshot.game.phase).toBe("reveal");
   state = await answer(host, "Reveal Red and Blue");
+  expect(state.snapshot.boxContents).toEqual({ red: "good", blue: "zonk" });
+  expect(state.publicBoard.settlement.zonkColor).toBe("blue");
   await expect(room.getByRole("heading", { name: /boxes are open/i })).toBeVisible();
   await expect(room.getByText(`${seats[bettorIndex]![0]} made the earliest uninterrupted correct pick.`)).toBeVisible();
   await phone.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -396,6 +410,7 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   expect(replacement.ok(), await replacement.text()).toBe(true);
   const next = await replacement.json();
   expect(next.snapshot.game).toMatchObject({ phase: "lobby" });
+  expect(next.snapshot.host.boxSetupAssigned).toBe(false);
   expect(next.snapshot.game.id).not.toBe(state.snapshot.game.id);
   await expect(host.getByRole("heading", { name: "Lobby", exact: true })).toBeVisible();
   const [previousExport] = await Promise.all([

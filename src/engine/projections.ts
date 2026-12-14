@@ -191,7 +191,7 @@ export function getPlayerProjection(
   const player = state.players[playerId];
   if (!player) throw new Error("Unknown player.");
   const revealedBoxContents: Partial<Record<BoxColor, string>> = {};
-  if (state.settlement?.revealed) {
+  if (state.settlement?.revealed && state.boxContents) {
     revealedBoxContents.red = state.boxContents.red;
     revealedBoxContents.blue = state.boxContents.blue;
   }
@@ -268,8 +268,9 @@ export function getHostProjection(state: GameState, asOf = new Date().toISOStrin
           : undefined;
   return {
     ...getPublicProjection(state, asOf),
+    boxSetupAssigned: Boolean(state.boxContents),
     hostPrompt,
-    boxContents: state.settlement?.revealed ? structuredClone(state.boxContents) : undefined,
+    boxContents: state.settlement?.revealed && state.boxContents ? structuredClone(state.boxContents) : undefined,
     hostSlots: {
       "host-a": giftInHostSlot(state, "host-a"),
       "host-b": giftInHostSlot(state, "host-b"),

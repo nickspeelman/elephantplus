@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import type { BoxColor } from "../shared/domain";
 import { ApiError, apiRequest, clearCsrf, commandId, downloadJson } from "./api";
 import { CloseGameControl } from "./CloseGameControl";
 import {
@@ -141,10 +142,12 @@ function HostLobby({
 }) {
   const joinUrl = useJoinUrl(snapshot);
   const [recovery, setRecovery] = useState<{ playerId: string; url: string }>();
-  const [boxSetup, setBoxSetup] = useState<JsonRecord>();
+  const [boxSetup, setBoxSetup] = useState<{ selected?: BoxColor; saved?: BoxColor }>();
   const [boxSetupBusy, setBoxSetupBusy] = useState(false);
+  const [boxSetupError, setBoxSetupError] = useState("");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
+  const boxSetupDirty = boxSetup?.selected !== boxSetup?.saved;
   async function issue(playerId: string) {
     setError("");
     try {
@@ -156,16 +159,31 @@ function HostLobby({
     }
   }
 
-  async function prepareBoxes() {
+  async function toggleBoxSetup() {
     if (boxSetup) { setBoxSetup(undefined); return; }
-    setError("");
+    setBoxSetupError("");
     setBoxSetupBusy(true);
     try {
       const response = await apiRequest(`/api/host/games/${encodeURIComponent(snapshot.id)}/box-setup`, { method: "POST", role: "host" });
-      setBoxSetup(asRecord(pick(asRecord(response), "contents")));
+      const contents = asRecord(asRecord(response).contents);
+      const saved = (["red", "blue"] as const).find((color) => contents[color] === "zonk");
+      setBoxSetup({ selected: saved, saved });
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not load the box setup.");
+      setBoxSetupError(reason instanceof Error ? reason.message : "Could not load the box setup.");
     } finally {
+      setBoxSetupBusy(false);
+    }
+  }
+
+  async function saveBoxAssignment(event: FormEvent) {
+    event.preventDefault();
+    const selected = boxSetup?.selected;
+    if (!selected || !boxSetupDirty || boxSetupBusy || starting) return;
+    setBoxSetupBusy(true);
+    try {
+      await onCommand("SET_BOX_ASSIGNMENT", { zonkColor: selected });
+      setBoxSetup({ selected, saved: selected });
+    } catch { /* The console displays the server error. */ } finally {
       setBoxSetupBusy(false);
     }
   }
@@ -181,8 +199,9 @@ function HostLobby({
       <Panel
         className="host-lobby-roster"
         title={`Players (${snapshot.players.length})`}
-        actions={<button className="button button--primary" type="button" onClick={startOpening} disabled={starting || snapshot.players.length < 2}>Freeze roster & start Round 1</button>}
+        actions={<button className="button button--primary" type="button" onClick={startOpening} disabled={starting || boxSetupBusy || boxSetupDirty || !snapshot.boxSetupAssigned || snapshot.players.length < 2}>Freeze roster & start Round 1</button>}
       >
+        {!snapshot.boxSetupAssigned && <p className="empty-copy">Assign the Mystery Boxes before starting Round 1.</p>}
         <div className="roster-list">
           {snapshot.players.map((player) => (
             <div key={player.id} className="roster-list__row">
@@ -204,17 +223,36 @@ function HostLobby({
       <Panel
         className="host-lobby-boxes"
         title="Mystery Box setup"
-        subtitle="Match the physical boxes before starting Round 1. Keep this screen out of the room’s view."
-        actions={<button type="button" className="button" onClick={() => void prepareBoxes()} disabled={boxSetupBusy}>
-          {boxSetup ? "Hide box assignment" : "Show private box assignment"}
+        subtitle={snapshot.boxSetupAssigned ? "Assignment saved. You can change it before Round 1." : "Choose which color holds the zonk."}
+        actions={<button type="button" className="button" onClick={() => void toggleBoxSetup()} disabled={boxSetupBusy || starting} aria-expanded={Boolean(boxSetup)}>
+          {boxSetup ? "Hide box setup" : "Open private box setup"}
         </button>}
       >
+        {boxSetupError && <Notice tone="error">{boxSetupError}</Notice>}
         {boxSetup && (
-          <Notice tone="warning">
-            <strong>Private box assignment</strong>
-            <span>Red: {boxSetup.red === "zonk" ? "Zonk" : "Good prize"}</span>
-            <span>Blue: {boxSetup.blue === "zonk" ? "Zonk" : "Good prize"}</span>
-          </Notice>
+          <form className="host-box-form" onSubmit={saveBoxAssignment}>
+            <fieldset disabled={boxSetupBusy || starting}>
+              <legend>Which box holds the zonk?</legend>
+              <div className="host-box-choices">
+                {(["red", "blue"] as const).map((color) => (
+                  <label key={color}>
+                    <input type="radio" name="zonk-box-color" value={color} checked={boxSetup.selected === color} onChange={() => setBoxSetup({ ...boxSetup, selected: color })} />
+                    <span>{color === "red" ? "Red box" : "Blue box"}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            {boxSetup.selected && (
+              <div className="host-box-results">
+                <span>Red: {boxSetup.selected === "red" ? "Zonk" : "Good prize"}</span>
+                <span>Blue: {boxSetup.selected === "blue" ? "Zonk" : "Good prize"}</span>
+              </div>
+            )}
+            <p className="empty-copy">The other box holds the good prize. Pack or label the physical boxes to match and hide this setup from the room.</p>
+            <button className="button button--primary" type="submit" disabled={!boxSetup.selected || !boxSetupDirty || boxSetupBusy || starting}>
+              {boxSetupBusy ? "Saving…" : "Save box assignment"}
+            </button>
+          </form>
         )}
       </Panel>
     </div>

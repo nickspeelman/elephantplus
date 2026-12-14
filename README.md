@@ -126,7 +126,7 @@ npm run build
 
 ## Host rehearsal path
 
-1. Sign in and create the lobby. Open **Show private box assignment** and pack or label the physical Red and Blue boxes to match. Hide the assignment before turning the laptop toward the room.
+1. Sign in and create the lobby. Click **Open private box setup**, choose the Red or Blue box for the zonk, and click **Save box assignment**. The other box holds the good prize. Pack or label the physical boxes to match, then click **Hide box setup**. The assignment can be changed until you start Round 1.
 2. Open the room board and move it to the extended display.
 3. Join test seats from phone-sized windows; names and pronouns are required.
 4. Start Round 1, call each opener, choose a wrapped slot, and record its gift name.

@@ -212,6 +212,13 @@ function mapHostCommand(state: GameState, body: Record<string, unknown>): GameCo
     : {};
   const base = { commandId, expectedVersion };
   switch (type) {
+    case "SET_BOX_ASSIGNMENT": {
+      const zonkColor = payload.zonkColor;
+      if (zonkColor !== "red" && zonkColor !== "blue") {
+        throw new HttpError(422, "Choose red or blue as the zonk Mystery Box.", "invalid_box_color");
+      }
+      return { type, ...base, zonkColor };
+    }
     case "START_OPENING": return { type, ...base };
     case "CALL_OPENING": return { type, ...base };
     case "CONFIRM_OPENING":
@@ -395,7 +402,11 @@ app.post("/api/host/games", requireCsrf(), async (c) => {
         actor: { role: "host", id: null, sessionId: auth.id },
         response,
         rngSeed: seed,
-        config: { rulesVersion: result.state.rulesVersion, recoveryMinutes: 30 },
+        config: {
+          rulesVersion: result.state.rulesVersion,
+          recoveryMinutes: 30,
+          boxAssignmentMode: "host-manual",
+        },
         now: at,
       });
       c.header("X-CSRF-Token", auth.csrfToken);
@@ -483,7 +494,11 @@ app.post("/api/host/games/:game/close-and-new", requireCsrf(), async (c) => {
         actor: { role: "host", id: null, sessionId: auth.id },
         response,
         rngSeed: seed,
-        config: { rulesVersion: result.state.rulesVersion, recoveryMinutes: 30 },
+        config: {
+          rulesVersion: result.state.rulesVersion,
+          recoveryMinutes: 30,
+          boxAssignmentMode: "host-manual",
+        },
         now: at,
       });
       if (committed) {
@@ -531,12 +546,9 @@ app.post("/api/host/games/:game/box-setup", requireCsrf(), async (c) => {
   }
   c.header("Cache-Control", "no-store");
   c.header("X-CSRF-Token", c.get("auth").csrfToken);
-  return c.json({
-    contents: {
-      red: state.boxContents.red,
-      blue: state.boxContents.blue,
-    },
-  });
+  return c.json(state.boxContents
+    ? { assigned: true, contents: { red: state.boxContents.red, blue: state.boxContents.blue } }
+    : { assigned: false });
 });
 
 app.post("/api/host/games/:game/commands", requireCsrf(), async (c) => {

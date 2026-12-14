@@ -1,7 +1,16 @@
-import { replayEvents, type EventDraft, type EventVisibility, type Phase, type Principal, type ReplayProjection } from "../engine";
+import {
+  replayEventsWithSecrets,
+  type EventDraft,
+  type EventVisibility,
+  type Phase,
+  type Principal,
+  type ReplayProjection,
+  type SecretReplayProjection,
+} from "../engine";
 
 export interface ExportLedgerVerification {
   projection: ReplayProjection;
+  secretProjection: SecretReplayProjection;
   eventCount: number;
   firstSequence: number;
   lastSequence: number;
@@ -130,10 +139,25 @@ export function verifyExportLedger(payload: unknown): ExportLedgerVerification {
   const ids = events.map((event) => String(event.eventId));
   if (new Set(ids).size !== ids.length) throw new Error("The export contains duplicate event IDs.");
 
-  const projection = replayEvents(events.map(toEventDraft));
+  const replayed = replayEventsWithSecrets(events.map(toEventDraft));
+  const projection = replayed.projection;
   const expected = record(root.replayProjection, "The export has no final replayProjection.");
   if (canonical(projection) !== canonical(expected)) {
     throw new Error("Replaying the exported event ledger did not reproduce the final projection.");
+  }
+
+  const finalState = record(root.finalState, "The export has no final state.");
+  const finalSecret: SecretReplayProjection = finalState.boxContents
+    ? { boxContents: record(finalState.boxContents, "The final box assignment is invalid.") as SecretReplayProjection["boxContents"] }
+    : {};
+  const expectedSecret = root.secretReplayProjection === undefined
+    ? finalSecret
+    : record(root.secretReplayProjection, "The export has an invalid secret replay projection.") as SecretReplayProjection;
+  if (canonical(expectedSecret) !== canonical(finalSecret)) {
+    throw new Error("The secret replay witness does not match the exported final state.");
+  }
+  if (canonical(replayed.secretProjection) !== canonical(expectedSecret)) {
+    throw new Error("Replaying the exported secret events did not reproduce the Mystery Box assignment.");
   }
 
   const replayedPool = replayPool(events);
@@ -143,6 +167,7 @@ export function verifyExportLedger(payload: unknown): ExportLedgerVerification {
   }
   return {
     projection,
+    secretProjection: replayed.secretProjection,
     eventCount: events.length,
     firstSequence: 1,
     lastSequence: events.length,

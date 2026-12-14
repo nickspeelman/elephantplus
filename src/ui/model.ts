@@ -69,6 +69,7 @@ export interface NormalizedSnapshot {
   eventCursor: number;
   poolRevision: number;
   rosterFrozen: boolean;
+  boxSetupAssigned: boolean;
   players: PlayerView[];
   gifts: GiftView[];
   order: string[];
@@ -398,6 +399,7 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
     eventCursor: numeric(pick(state, "eventCursor", "ledgerSequence"), numeric(pick(raw, "eventCursor", "ledgerSequence"))),
     poolRevision: numeric(pick(game, "poolRevision"), numeric(pick(pool, "revision", "version"), numeric(pick(state, "poolRevision")))),
     rosterFrozen: bool(pick(game, "rosterFrozen"), bool(pick(state, "rosterFrozen"), phase !== "lobby")),
+    boxSetupAssigned: bool(pick(hostState, "boxSetupAssigned")),
     players,
     gifts,
     order: orderRaw.filter((v): v is string => typeof v === "string"),

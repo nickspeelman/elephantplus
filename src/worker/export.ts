@@ -1,4 +1,4 @@
-import { buildReplayProjection } from "../engine/state";
+import { buildReplayProjection, buildSecretReplayProjection } from "../engine/state";
 import { deriveGameAnalytics } from "./analytics";
 import { getGameById, hydrateState } from "./db";
 import { HttpError } from "./types";
@@ -211,6 +211,7 @@ export async function buildGameExport(db: D1Database, gameId: string): Promise<R
     events,
     finalState: pseudonymousState,
     replayProjection: buildReplayProjection(state),
+    secretReplayProjection: buildSecretReplayProjection(state),
     replayVerification: {
       poolMatches: poolReplayMatches,
       replayedPoolSlots,

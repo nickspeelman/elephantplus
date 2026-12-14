@@ -89,6 +89,52 @@
   margin-top: 0.7rem;
 }
 
+.host-box-form {
+  display: grid;
+  gap: 0.65rem;
+  margin-top: 0.8rem;
+}
+
+.host-box-form fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.host-box-form legend {
+  margin-bottom: 0.4rem;
+  padding: 0;
+  font-weight: 700;
+}
+
+.host-box-choices,
+.host-box-results {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.8rem;
+}
+
+.host-box-choices label {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  cursor: pointer;
+}
+
+.host-box-choices input {
+  width: 1rem;
+  min-height: 1rem;
+  margin: 0;
+}
+
+.host-box-form .button {
+  justify-self: start;
+}
+
 .host-workspace .host-action-panel {
   padding: 0;
   border-color: rgb(255 117 166 / 0.38);

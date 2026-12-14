@@ -8,6 +8,7 @@ import {
   applyGameCommand,
   applyPoolCommand,
   buildReplayProjection,
+  buildSecretReplayProjection,
   createGame,
   getHostProjection,
   getPlayerProjection,
@@ -16,6 +17,7 @@ import {
   joinPlayer,
   poolFavoritePlayerIds,
   replayEvents,
+  replayEventsWithSecrets,
 } from "../src/engine";
 import { hostControls, playerSnapshot } from "../src/worker/projection";
 
@@ -38,6 +40,14 @@ function fixtureInRound2(playerCount = 3): Fixture {
   const events: EventDraft[] = [];
   let result = createGame({ gameId: "game-1", code: "ELPHNT", commandId: "create" }, context);
   let state = result.state;
+  events.push(...result.events);
+  result = applyGameCommand(state, {
+    type: "SET_BOX_ASSIGNMENT",
+    commandId: "set-boxes",
+    expectedVersion: state.version,
+    zonkColor: "red",
+  }, context);
+  state = result.state;
   events.push(...result.events);
   const playerIds: PlayerId[] = [];
   for (let index = 0; index < playerCount; index += 1) {
@@ -86,6 +96,106 @@ function fixtureInRound3(playerCount = 3): Fixture {
 }
 
 describe("ELEPHANT+ engine full flow", () => {
+  it("requires an audited manual Mystery Box assignment without consuming game RNG", () => {
+    const clock = new TestClock("2026-12-10T18:00:00.000Z");
+    const random = new SequenceRandom([0.75], 0.5);
+    const context: EngineContext = { clock, random, ids: new SequenceIds() };
+    const events: EventDraft[] = [];
+    let result = createGame({ gameId: "manual-boxes", code: "BOXSET", commandId: "create" }, context);
+    let state = result.state;
+    events.push(...result.events);
+
+    expect(state.boxContents).toBeUndefined();
+    expect(random.calls).toEqual([]);
+    expect(result.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "MYSTERY_BOXES_CREATED", visibility: "secret" }),
+    ]));
+    expect(JSON.stringify(result.events.find(event => event.type === "MYSTERY_BOXES_CREATED")?.data)).not.toMatch(/good|zonk/);
+    expect(getPublicProjection(state)).not.toHaveProperty("boxSetupAssigned");
+    expect(getHostProjection(state)).toMatchObject({ boxSetupAssigned: false, boxContents: undefined });
+
+    for (const [index, name] of ["Maya", "Lee"].entries()) {
+      result = joinPlayer(state, {
+        commandId: `join-box-${index}`,
+        displayName: name,
+        pronouns: index === 0 ? "she/her" : "they/them",
+      }, context);
+      state = result.state;
+      events.push(...result.events);
+    }
+    expect(() => applyGameCommand(state, {
+      type: "START_OPENING",
+      commandId: "too-soon",
+      expectedVersion: state.version,
+    }, context)).toThrowError(expect.objectContaining({ code: "BOX_ASSIGNMENT_REQUIRED" }));
+
+    const assign = (zonkColor: "red" | "blue", commandId: string): EventDraft[] => {
+      const assigned = applyGameCommand(state, {
+        type: "SET_BOX_ASSIGNMENT",
+        commandId,
+        expectedVersion: state.version,
+        zonkColor,
+      }, context);
+      state = assigned.state;
+      events.push(...assigned.events);
+      return assigned.events;
+    };
+    const first = assign("red", "assign-red");
+    expect(state.boxContents).toEqual({ red: "zonk", blue: "good" });
+    expect(first).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "BOX_ASSIGNMENT_SET",
+        visibility: "secret",
+        data: { zonkColor: "red", previousZonkColor: undefined },
+      }),
+    ]));
+    expect(getPublicProjection(state)).not.toHaveProperty("boxSetupAssigned");
+    expect(getPlayerProjection(state, state.playerOrder[0]!)).not.toHaveProperty("boxSetupAssigned");
+    expect(getHostProjection(state)).toMatchObject({ boxSetupAssigned: true, boxContents: undefined });
+
+    const corrected = assign("blue", "correct-blue");
+    expect(state.boxContents).toEqual({ red: "good", blue: "zonk" });
+    expect(corrected.find(event => event.type === "BOX_ASSIGNMENT_SET")?.data).toEqual({
+      zonkColor: "blue",
+      previousZonkColor: "red",
+    });
+    expect(random.calls).toEqual([]);
+    expect(replayEvents(events)).toEqual(buildReplayProjection(state));
+    expect(replayEventsWithSecrets(events).secretProjection).toEqual(buildSecretReplayProjection(state));
+    const tamperedArchivedSetup = structuredClone(events);
+    const latestSetup = [...tamperedArchivedSetup].reverse().find(event => event.type === "BOX_ASSIGNMENT_SET")!;
+    latestSetup.data.zonkColor = "red";
+    expect(replayEvents(tamperedArchivedSetup)).toEqual(buildReplayProjection(state));
+    expect(replayEventsWithSecrets(tamperedArchivedSetup).secretProjection)
+      .not.toEqual(buildSecretReplayProjection(state));
+
+    result = applyGameCommand(state, {
+      type: "START_OPENING",
+      commandId: "start-after-setup",
+      expectedVersion: state.version,
+    }, context);
+    state = result.state;
+    events.push(...result.events);
+    expect(random.calls).toEqual(["opening-order:1"]);
+    expect(() => applyGameCommand(state, {
+      type: "SET_BOX_ASSIGNMENT",
+      commandId: "late-correction",
+      expectedVersion: state.version,
+      zonkColor: "red",
+    }, context)).toThrowError(expect.objectContaining({ code: "BOX_ASSIGNMENT_CLOSED" }));
+
+    // Historical creation events introduced inventory and assignment together.
+    const legacyCreate = structuredClone(events.slice(0, 3));
+    const inventory = legacyCreate.find(event => event.type === "MYSTERY_BOXES_CREATED")!;
+    inventory.type = "BOX_ASSIGNMENT_CREATED";
+    inventory.data = { ...inventory.data, sample: 0.75, red: "good", blue: "zonk" };
+    expect(replayEvents(legacyCreate)).toEqual(buildReplayProjection(createGame({
+      gameId: "manual-boxes",
+      code: "BOXSET",
+      commandId: "create",
+    }, { clock, random: new SequenceRandom(), ids: new SequenceIds() }).state));
+  });
+
   it("requires names and pronouns, rejects folded duplicate names, and freezes the roster", () => {
     const clock = new TestClock("2026-12-10T18:00:00.000Z");
     const context = { clock, random: new SequenceRandom(), ids: new SequenceIds() };
@@ -95,8 +205,25 @@ describe("ELEPHANT+ engine full flow", () => {
     expect(() => joinPlayer(state, { commandId: "j2", displayName: "maya", pronouns: "they/them" }, context)).toThrowError(/already/);
     state = joinPlayer(state, { commandId: "international-name", displayName: "Straße", pronouns: "they/them" }, context).state;
     expect(() => joinPlayer(state, { commandId: "case-folded-name", displayName: "STRASSE", pronouns: "they/them" }, context)).toThrowError(/already/);
+    state = applyGameCommand(state, { type: "SET_BOX_ASSIGNMENT", commandId: "boxes", expectedVersion: state.version, zonkColor: "blue" }, context).state;
     state = applyGameCommand(state, { type: "START_OPENING", commandId: "start", expectedVersion: state.version }, context).state;
     expect(() => joinPlayer(state, { commandId: "late", displayName: "Lee", pronouns: "he/him" }, context)).toThrowError(/frozen/);
+  });
+
+  it("accepts a legacy saved lobby that already contains a valid assignment", () => {
+    const context: EngineContext = {
+      clock: new TestClock("2026-12-10T18:00:00.000Z"),
+      random: new SequenceRandom([], 0.5),
+      ids: new SequenceIds(),
+    };
+    let state = createGame({ gameId: "legacy-save", code: "LEGACY", commandId: "legacy-create" }, context).state;
+    state.boxContents = { red: "good", blue: "zonk" };
+    state = joinPlayer(state, { commandId: "legacy-join", displayName: "Lee", pronouns: "they/them" }, context).state;
+    expect(() => applyGameCommand(state, {
+      type: "START_OPENING",
+      commandId: "legacy-opening",
+      expectedVersion: state.version,
+    }, context)).not.toThrow();
   });
 
   it("derives a public Round 1 divider until the host starts Round 2", () => {
@@ -110,6 +237,7 @@ describe("ELEPHANT+ engine full flow", () => {
     const run = (command: { type: GameCommand["type"]; commandId: string; [key: string]: unknown }): void => {
       state = applyGameCommand(state, { ...command, expectedVersion: state.version } as GameCommand, context).state;
     };
+    run({ type: "SET_BOX_ASSIGNMENT", commandId: "boxes", zonkColor: "red" });
     run({ type: "START_OPENING", commandId: "opening" });
     run({ type: "CALL_OPENING", commandId: "call" });
     const giftId = Object.values(state.gifts).find(gift => gift.kind === "ordinary")!.id;
@@ -443,7 +571,7 @@ describe("ELEPHANT+ engine full flow", () => {
 
   it("awards the earliest uninterrupted correct pick after a box enters play", () => {
     const f = fixtureInRound3(3);
-    const zonkColor = f.state.boxContents.red === "zonk" ? "red" : "blue";
+    const zonkColor = f.state.boxContents!.red === "zonk" ? "red" : "blue";
     const zonkHostSlot = (Object.entries(f.state.holderByGift).find(([giftId, holder]) => {
       const gift = f.state.gifts[giftId];
       return gift.kind === "box" && gift.color === zonkColor && holder.kind === "host";
@@ -510,6 +638,13 @@ describe("ELEPHANT+ engine full flow", () => {
     f.command("RECORD_FALLBACK", { disposition: "Use a raffle for both host gifts" });
     expect(f.state.phase).toBe("finished");
     expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+
+    const missingSetup = f.events.filter(event => event.type !== "BOX_ASSIGNMENT_SET");
+    expect(() => replayEvents(missingSetup)).toThrowError(/without a recorded Mystery Box setup/);
+    const changedSetup = structuredClone(f.events);
+    const setup = changedSetup.find(event => event.type === "BOX_ASSIGNMENT_SET")!;
+    setup.data.zonkColor = setup.data.zonkColor === "red" ? "blue" : "red";
+    expect(() => replayEvents(changedSetup)).toThrowError(/did not match the recorded setup/);
   });
 
   it("opens player feedback only after the public reveal and keeps it open after finish", () => {

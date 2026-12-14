@@ -238,7 +238,8 @@ export interface GameState {
   playerOrder: PlayerId[];
   gifts: Record<GiftId, GiftState>;
   holderByGift: Record<GiftId, Holder>;
-  boxContents: Record<BoxColor, BoxContent>;
+  /** Absent on a new game until the host records the physical box setup. */
+  boxContents?: Record<BoxColor, BoxContent>;
   opening?: OpeningState;
   round2?: Round2State;
   round3?: Round3State;
@@ -281,6 +282,7 @@ export interface CreateGameInput { gameId: GameId; code: string; commandId: Comm
 export interface JoinPlayerInput { commandId: CommandId; displayName: string; pronouns: string }
 
 export type GameCommand =
+  | { type: "SET_BOX_ASSIGNMENT"; commandId: CommandId; expectedVersion: number; zonkColor: BoxColor }
   | { type: "START_OPENING"; commandId: CommandId; expectedVersion: number }
   | { type: "CALL_OPENING"; commandId: CommandId; expectedVersion: number }
   | { type: "CONFIRM_OPENING"; commandId: CommandId; expectedVersion: number; giftId: GiftId; revealedName: string }
@@ -324,4 +326,9 @@ export interface ReplayProjection {
   lastDecisionAt: Partial<Record<PlayerId, string>>;
   poolSlots: Record<PlayerId, PoolSlot[]>;
   settlement?: SettlementState;
+}
+
+/** Host/export-only replay material that must never enter a public snapshot. */
+export interface SecretReplayProjection {
+  boxContents?: Record<BoxColor, BoxContent>;
 }

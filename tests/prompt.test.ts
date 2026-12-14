@@ -19,6 +19,7 @@ it("calls on Lee for the committed Lamp defense, and resumes it after a reload",
     state = result.state;
     return result;
   };
+  run("SET_BOX_ASSIGNMENT", { zonkColor: "red" });
   run("START_OPENING");
   for (const revealedName of ["Puzzle", "Lamp", "Blanket"]) {
     run("CALL_OPENING");

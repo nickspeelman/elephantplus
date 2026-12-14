@@ -1,6 +1,7 @@
 import { caseFold } from "unicode-case-folding";
 import type {
   BoxColor,
+  BoxContent,
   EventDraft,
   GameState,
   GiftId,
@@ -12,6 +13,7 @@ import type {
   PlayerId,
   PoolSlot,
   ReplayProjection,
+  SecretReplayProjection,
   SettlementState,
 } from "../shared/domain";
 import { RuleError, invariant } from "./errors";
@@ -97,6 +99,12 @@ export function buildReplayProjection(state: GameState): ReplayProjection {
   };
 }
 
+export function buildSecretReplayProjection(state: GameState): SecretReplayProjection {
+  return {
+    boxContents: state.boxContents ? structuredClone(state.boxContents) : undefined,
+  };
+}
+
 interface EventReplayWork {
   created: boolean;
   phase: Phase;
@@ -105,6 +113,7 @@ interface EventReplayWork {
   playerOrder: PlayerId[];
   lockedPlayers: Set<PlayerId>;
   boxGiftIds: Partial<Record<BoxColor, GiftId>>;
+  boxContents?: Record<BoxColor, BoxContent>;
   holders: Record<GiftId, Holder>;
   tokens: Record<PlayerId, number>;
   shieldGiftId?: GiftId;
@@ -268,15 +277,51 @@ function applyReplayEvent(
       work.created = true;
       work.phase = "lobby";
       return;
+    case "MYSTERY_BOXES_CREATED":
     case "BOX_ASSIGNMENT_CREATED": {
       const ids = data.giftIds as Partial<Record<BoxColor, GiftId>> | undefined;
       const affected = event.affectedGiftIds ?? [];
       const red = ids?.red ?? affected[0];
       const blue = ids?.blue ?? affected[1];
       replayAssert(red && blue && red !== blue, "The secret box event did not identify both gifts.", event);
+      replayAssert(!work.boxGiftIds.red && !work.boxGiftIds.blue, "The Mystery Box inventory was created more than once.", event);
+      const initialHostSlots = data.initialHostSlots as Partial<Record<HostSlotId, GiftId>> | undefined;
+      if (initialHostSlots) {
+        replayAssert(
+          initialHostSlots["host-a"] === red && initialHostSlots["host-b"] === blue,
+          "The initial Mystery Box host slots did not match their gift IDs.",
+          event,
+        );
+      }
       work.boxGiftIds = { red, blue };
       work.holders[red] = { kind: "host", slotId: "host-a" };
       work.holders[blue] = { kind: "host", slotId: "host-b" };
+      if (event.type === "BOX_ASSIGNMENT_CREATED") {
+        const redContent = data.red as BoxContent | undefined;
+        const blueContent = data.blue as BoxContent | undefined;
+        if (redContent !== undefined || blueContent !== undefined) {
+          replayAssert(
+            (redContent === "zonk" && blueContent === "good")
+              || (redContent === "good" && blueContent === "zonk"),
+            "The legacy Mystery Box assignment did not contain one good prize and one zonk.",
+            event,
+          );
+          work.boxContents = { red: redContent, blue: blueContent } as Record<BoxColor, BoxContent>;
+        }
+      }
+      return;
+    }
+    case "BOX_ASSIGNMENT_SET": {
+      replayAssert(work.boxGiftIds.red && work.boxGiftIds.blue, "A Mystery Box assignment occurred before the box inventory was created.", event);
+      const zonkColor = data.zonkColor as BoxColor;
+      replayAssert(zonkColor === "red" || zonkColor === "blue", "A Mystery Box assignment used an invalid color.", event);
+      const previousZonkColor = work.boxContents
+        ? work.boxContents.red === "zonk" ? "red" : "blue"
+        : undefined;
+      replayAssert(data.previousZonkColor === previousZonkColor, "A Mystery Box correction did not match the prior assignment.", event);
+      work.boxContents = zonkColor === "red"
+        ? { red: "zonk", blue: "good" }
+        : { red: "good", blue: "zonk" };
       return;
     }
     case "PLAYER_JOINED": {
@@ -503,6 +548,8 @@ function applyReplayEvent(
       return;
     case "BOXES_REVEALED": {
       const contents = data.contents as Record<BoxColor, "good" | "zonk">;
+      replayAssert(work.boxContents, "The boxes were revealed without a recorded Mystery Box setup.", event);
+      replayAssert(sameValue(contents, work.boxContents), "The revealed Mystery Box contents did not match the recorded setup.", event);
       const holders = data.holders as Record<BoxColor, Holder>;
       const zonkColor: BoxColor = contents.red === "zonk" ? "red" : "blue";
       work.settlement = { revealed: true, revealedAt: event.at, zonkColor, zonkHolder: structuredClone(holders[zonkColor]) };
@@ -569,7 +616,12 @@ function applyReplayEvent(
  * records are used only as integrity witnesses; their embedded state is never
  * used as the source of the returned result.
  */
-export function replayEvents(events: EventDraft[]): ReplayProjection {
+export interface ReplayWithSecrets {
+  projection: ReplayProjection;
+  secretProjection: SecretReplayProjection;
+}
+
+export function replayEventsWithSecrets(events: EventDraft[]): ReplayWithSecrets {
   if (events.length === 0) throw new RuleError("REPLAY_EMPTY", "The event stream is empty.");
   const groups: EventDraft[][] = [];
   const seenCommandIds = new Set<string>();
@@ -628,7 +680,16 @@ export function replayEvents(events: EventDraft[]): ReplayProjection {
   }
   replayAssert(work.created, "The event stream has no GAME_CREATED event.");
   replayAssert(checkpointCount > 0, "The event stream has no integrity checkpoints.");
-  return projectionFromReplay(work);
+  return {
+    projection: projectionFromReplay(work),
+    secretProjection: {
+      boxContents: work.boxContents ? structuredClone(work.boxContents) : undefined,
+    },
+  };
+}
+
+export function replayEvents(events: EventDraft[]): ReplayProjection {
+  return replayEventsWithSecrets(events).projection;
 }
 
 export function assertGameInvariants(state: GameState): void {
@@ -643,6 +704,18 @@ export function assertGameInvariants(state: GameState): void {
   const hostA = giftInHostSlot(state, "host-a");
   const hostB = giftInHostSlot(state, "host-b");
   invariant(hostA !== undefined && hostB !== undefined && hostA !== hostB, "INVARIANT_HOST_SLOTS", "Both host slots must contain one gift.");
+
+  if (state.boxContents) {
+    invariant(
+      (state.boxContents.red === "zonk" && state.boxContents.blue === "good")
+        || (state.boxContents.red === "good" && state.boxContents.blue === "zonk"),
+      "INVARIANT_BOX_ASSIGNMENT",
+      "Exactly one Mystery Box must contain the zonk.",
+    );
+  }
+  if (state.phase !== "lobby") {
+    invariant(state.boxContents, "INVARIANT_BOX_ASSIGNMENT", "Mystery Boxes must be assigned before the roster freezes.");
+  }
 
   const playerGiftCounts = new Map<PlayerId, number>();
   for (const holder of Object.values(state.holderByGift)) {
