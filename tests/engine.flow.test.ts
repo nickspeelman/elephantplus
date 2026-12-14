@@ -78,7 +78,6 @@ function fixtureInRound2(playerCount = 3): Fixture {
   fixture = { state, context, clock, events, playerIds, command: run } as Fixture;
   run("START_OPENING");
   while (state.phase === "opening" && state.opening!.cursor < state.opening!.order.length) {
-    run("CALL_OPENING");
     const giftId = Object.values(state.gifts)
       .find(gift => gift.kind === "ordinary" && state.holderByGift[gift.id]?.kind === "wrapped")!.id;
     run("CONFIRM_OPENING", { giftId, revealedName: `Gift ${state.opening!.cursor + 1}` });
@@ -226,6 +225,54 @@ describe("ELEPHANT+ engine full flow", () => {
     }, context)).not.toThrow();
   });
 
+  it("calls and advances opening slots automatically, including from a legacy uncalled slot", () => {
+    const clock = new TestClock("2026-12-10T18:00:00.000Z");
+    const context: EngineContext = {
+      clock,
+      random: new SequenceRandom([], 0.5),
+      ids: new SequenceIds(),
+    };
+    let state = createGame({ gameId: "opening-game", code: "OPENER", commandId: "create" }, context).state;
+    for (const displayName of ["Maya", "Lee", "Jo"]) {
+      state = joinPlayer(state, { commandId: `join-${displayName}`, displayName, pronouns: "they/them" }, context).state;
+    }
+    const run = (command: { type: GameCommand["type"]; commandId: string; [key: string]: unknown }) => {
+      const result = applyGameCommand(state, { ...command, expectedVersion: state.version } as GameCommand, context);
+      state = result.state;
+      return result.events;
+    };
+    run({ type: "SET_BOX_ASSIGNMENT", commandId: "boxes", zonkColor: "red" });
+    const started = run({ type: "START_OPENING", commandId: "opening" });
+    const [first, second, third] = state.opening!.order;
+    const wrapped = Object.values(state.gifts).filter(gift => gift.kind === "ordinary");
+    const [lamp, puzzle, blanket] = wrapped;
+    expect(state.opening!.called).toMatchObject({ playerId: first, calledAt: clock.now() });
+    expect(started.filter(event => event.type === "OPENING_CALLED")).toEqual([
+      expect.objectContaining({ data: { playerId: first, orderIndex: 0 } }),
+    ]);
+    const firstDecision = state.opening!.called!;
+
+    clock.advance(900);
+    const confirmed = run({ type: "CONFIRM_OPENING", commandId: "lamp", giftId: lamp.id, revealedName: "Lamp" });
+    expect(giftOfPlayer(state, first)).toBe(lamp.id);
+    expect(confirmed.map(event => event.type)).toEqual(["GIFT_REVEALED", "OPENING_CONFIRMED", "OPENING_CALLED", "STATE_COMMITTED"]);
+    expect(confirmed[1]).toMatchObject({ decisionId: firstDecision.decisionId, data: { calledAt: firstDecision.calledAt, confirmedAt: clock.now() } });
+    expect(confirmed[2]).toMatchObject({ data: { playerId: second, orderIndex: 1 } });
+    expect(state.opening!.called).toMatchObject({ playerId: second, calledAt: clock.now() });
+
+    delete state.opening!.called;
+    expect(hostControls(state)).toMatchObject({ decisionPlayerId: second, legalActions: ["CONFIRM_OPENING", "PAUSE_GAME"] });
+    const resumed = run({ type: "CONFIRM_OPENING", commandId: "puzzle", giftId: puzzle.id, revealedName: "Puzzle" });
+    expect(resumed.filter(event => event.type === "OPENING_CALLED").map(event => event.data.playerId)).toEqual([second, third]);
+    expect(giftOfPlayer(state, second)).toBe(puzzle.id);
+    expect(state.opening!.called).toMatchObject({ playerId: third });
+
+    const finished = run({ type: "CONFIRM_OPENING", commandId: "blanket", giftId: blanket.id, revealedName: "Blanket" });
+    expect(finished.some(event => event.type === "OPENING_CALLED")).toBe(false);
+    expect(state.opening!.called).toBeUndefined();
+    expect(getPublicProjection(state).roundDivider).toMatchObject({ nextRound: 2 });
+  });
+
   it("derives a public Round 1 divider until the host starts Round 2", () => {
     const context: EngineContext = {
       clock: new TestClock("2026-12-10T18:00:00.000Z"),
@@ -239,7 +286,6 @@ describe("ELEPHANT+ engine full flow", () => {
     };
     run({ type: "SET_BOX_ASSIGNMENT", commandId: "boxes", zonkColor: "red" });
     run({ type: "START_OPENING", commandId: "opening" });
-    run({ type: "CALL_OPENING", commandId: "call" });
     const giftId = Object.values(state.gifts).find(gift => gift.kind === "ordinary")!.id;
     run({ type: "CONFIRM_OPENING", commandId: "confirm", giftId, revealedName: "Lamp" });
 

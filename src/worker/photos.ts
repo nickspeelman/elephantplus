@@ -1,5 +1,5 @@
 import { sanitizeJpeg } from "./jpeg";
-import { HttpError } from "./types";
+import { HttpError, removedSeatError } from "./types";
 
 export type PhotoKind = "player" | "gift";
 
@@ -38,6 +38,17 @@ export function normalizePhotoBlob(value: unknown): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+async function photoWriteError(db: D1Database, gameId: string, playerId: string, message: string): Promise<HttpError> {
+  const row = await db.prepare(
+    `SELECT games.archived_at, players.status FROM games LEFT JOIN players ON players.game_id = games.id AND players.id = ? WHERE games.id = ?`,
+  ).bind(playerId, gameId).first<{ archived_at: string | null; status: string | null }>();
+  if (row?.archived_at) {
+    return new HttpError(409, "This game was closed by the host.", "game_archived", { archivedAt: row.archived_at });
+  }
+  if (row?.status === "removed") return removedSeatError();
+  return new HttpError(500, message, "photo_unconfirmed");
+}
+
 export async function storePhoto(
   db: D1Database,
   gameId: string,
@@ -54,6 +65,7 @@ export async function storePhoto(
        (game_id, kind, subject_id, uploader_player_id, revision, jpeg, width, height, updated_at)
        SELECT id, ?, ?, ?, 1, ?, ?, ?, ? FROM games
         WHERE id = ? AND archived_at IS NULL
+          AND EXISTS (SELECT 1 FROM players WHERE game_id = games.id AND id = ? AND status <> 'removed')
        ON CONFLICT(game_id, kind, subject_id) DO UPDATE SET
          uploader_player_id = excluded.uploader_player_id,
          revision = photos.revision + 1,
@@ -71,15 +83,11 @@ export async function storePhoto(
       sanitized.height,
       now,
       gameId,
+      uploaderPlayerId,
     )
     .run();
   if (Number(written.meta.changes ?? 0) !== 1) {
-    const game = await db.prepare("SELECT archived_at FROM games WHERE id = ?")
-      .bind(gameId).first<{ archived_at: string | null }>();
-    if (game?.archived_at) {
-      throw new HttpError(409, "This game was closed by the host.", "game_archived", { archivedAt: game.archived_at });
-    }
-    throw new HttpError(500, "The photo could not be stored.", "photo_unconfirmed");
+    throw await photoWriteError(db, gameId, uploaderPlayerId, "The photo could not be stored.");
   }
   const row = await db
     .prepare("SELECT revision FROM photos WHERE game_id = ? AND kind = ? AND subject_id = ?")
@@ -109,20 +117,16 @@ export async function removePhoto(
        (game_id, kind, subject_id, uploader_player_id, revision, jpeg, width, height, updated_at)
        SELECT id, ?, ?, ?, 1, NULL, NULL, NULL, ? FROM games
         WHERE id = ? AND archived_at IS NULL
+          AND EXISTS (SELECT 1 FROM players WHERE game_id = games.id AND id = ? AND status <> 'removed')
        ON CONFLICT(game_id, kind, subject_id) DO UPDATE SET
          uploader_player_id = excluded.uploader_player_id,
          revision = photos.revision + 1,
          jpeg = NULL, width = NULL, height = NULL, updated_at = excluded.updated_at`,
     )
-    .bind(kind, subjectId, uploaderPlayerId, now, gameId)
+    .bind(kind, subjectId, uploaderPlayerId, now, gameId, uploaderPlayerId)
     .run();
   if (Number(written.meta.changes ?? 0) !== 1) {
-    const game = await db.prepare("SELECT archived_at FROM games WHERE id = ?")
-      .bind(gameId).first<{ archived_at: string | null }>();
-    if (game?.archived_at) {
-      throw new HttpError(409, "This game was closed by the host.", "game_archived", { archivedAt: game.archived_at });
-    }
-    throw new HttpError(500, "The photo removal could not be stored.", "photo_unconfirmed");
+    throw await photoWriteError(db, gameId, uploaderPlayerId, "The photo removal could not be stored.");
   }
   const row = await db
     .prepare("SELECT revision FROM photos WHERE game_id = ? AND kind = ? AND subject_id = ?")

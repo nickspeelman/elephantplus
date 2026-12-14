@@ -7,7 +7,7 @@ import {
   joinPlayer,
   type GameCommand,
   type GameState,
-  type HostSlotId,
+  type PrizeHostSlotId,
 } from "../engine";
 import {
   makeSession,
@@ -40,7 +40,7 @@ import { readPhoto, removePhoto, storePhoto, type PhotoKind } from "./photos";
 import { savePoolPick } from "./pool";
 import { hostSnapshot, playerSnapshot } from "./projection";
 import type { Env, GameRow, Variables } from "./types";
-import { HttpError } from "./types";
+import { HttpError, removedSeatError } from "./types";
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -175,6 +175,9 @@ async function buildPlayerEnvelope(
   playerId: string,
   at: string,
 ) {
+  if (state.players[playerId]?.removedAt) {
+    throw removedSeatError();
+  }
   const feedback = await env.DB.prepare("SELECT 1 AS present FROM feedback WHERE game_id = ? AND player_id = ?")
     .bind(row.id, playerId)
     .first<{ present: number }>();
@@ -212,6 +215,12 @@ function mapHostCommand(state: GameState, body: Record<string, unknown>): GameCo
     : {};
   const base = { commandId, expectedVersion };
   switch (type) {
+    case "RENAME_PLAYER":
+      return { type, ...base, playerId: requiredString(payload.playerId, "playerId"), name: requiredString(payload.name, "player name") };
+    case "RENAME_GIFT":
+      return { type, ...base, giftId: requiredString(payload.giftId, "giftId"), name: requiredString(payload.name, "gift name") };
+    case "REMOVE_PLAYER":
+      return { type, ...base, playerId: requiredString(payload.playerId, "playerId") };
     case "SET_BOX_ASSIGNMENT": {
       const zonkColor = payload.zonkColor;
       if (zonkColor !== "red" && zonkColor !== "blue") {
@@ -268,7 +277,7 @@ function mapHostCommand(state: GameState, body: Record<string, unknown>): GameCo
       const disposition = requiredString(payload.disposition, "disposition");
       if (!state.settlement?.poolWinnerId) return { type: "RECORD_FALLBACK", ...base, disposition };
       const explicit = payload.slotId;
-      let slotId: HostSlotId | undefined = explicit === "host-a" || explicit === "host-b" ? explicit : undefined;
+      let slotId: PrizeHostSlotId | undefined = explicit === "host-a" || explicit === "host-b" ? explicit : undefined;
       if (!slotId) {
         const normalized = disposition.toLocaleLowerCase("en-US");
         for (const candidate of ["host-a", "host-b"] as const) {
@@ -611,7 +620,7 @@ app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), 
   const row = await resolveGame(c.env.DB, c.req.param("game"));
   assertGameActive(row);
   const player = await getPlayer(c.env.DB, row.id, c.req.param("player"));
-  if (!player) throw new HttpError(404, "Player not found.", "player_not_found");
+  if (!player || player.status === "removed") throw new HttpError(404, "Player not found.", "player_not_found");
   const token = await hmacDigest(row.rng_seed, `recovery:${player.id}:${commandId}`);
   const digest = await sha256(token);
   const existing = await c.env.DB.prepare(
@@ -694,6 +703,8 @@ app.post("/api/player/games/:code/join", async (c) => {
       const snapshot = (response.snapshot ?? {}) as Record<string, unknown>;
       const playerView = (snapshot.player ?? {}) as Record<string, unknown>;
       const playerId = requiredString(playerView.playerId, "stored playerId");
+      const player = await getPlayer(c.env.DB, row.id, playerId);
+      if (player?.status === "removed") throw removedSeatError();
       const token = await hmacDigest(row.rng_seed, `join-session:${commandId}:${joinNonce}`);
       const csrf = await hmacDigest(row.rng_seed, `join-csrf:${commandId}:${joinNonce}`);
       const session = await makeSession("player", now(), row.id, playerId, 1, { token, csrf });
@@ -760,7 +771,8 @@ app.post("/api/player/recover", async (c) => {
     c.env.DB.prepare(
       `UPDATE recovery_tokens SET consumed_at = ?, consumed_by_session_id = ?
         WHERE token_digest = ? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?
-          AND EXISTS (SELECT 1 FROM games WHERE id = ? AND archived_at IS NULL)`,
+          AND EXISTS (SELECT 1 FROM games WHERE id = ? AND archived_at IS NULL)
+          AND EXISTS (SELECT 1 FROM players WHERE game_id = recovery_tokens.game_id AND id = recovery_tokens.player_id AND status <> 'removed')`,
     ).bind(at, session.id, digest, at, row.id),
     c.env.DB.prepare(
       `UPDATE players SET session_generation = ?, updated_at = ?
@@ -810,7 +822,7 @@ app.post("/api/player/recover", async (c) => {
   return c.json({ ...response, csrfToken: session.csrf });
 });
 
-app.use("/api/player/games/*", requireRole("player"));
+app.use("/api/player/games/:code/*", requireRole("player"));
 
 app.get("/api/player/games/:code/snapshot", async (c) => {
   const row = await getGameByCode(c.env.DB, c.req.param("code"));
@@ -834,6 +846,7 @@ app.put("/api/player/games/:code/pool/:slot", requireCsrf(), async (c) => {
   if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
   const player = await getPlayer(c.env.DB, row.id, auth.playerId);
   if (!player) throw new HttpError(404, "Player not found.", "player_not_found");
+  if (player.status === "removed") throw removedSeatError();
   const commandId = requiredString(body.commandId, "commandId");
   const targetPlayerId = body.targetPlayerId === null || body.targetPlayerId === "" ? null : requiredString(body.targetPlayerId, "targetPlayerId");
   const save = await savePoolPick(c.env.DB, {
@@ -904,8 +917,9 @@ app.post("/api/player/games/:code/feedback", requireCsrf(), async (c) => {
   await c.env.DB.prepare(
     `INSERT OR IGNORE INTO feedback
        (game_id, player_id, survey_version, answers_json, command_id, submitted_at)
-     SELECT ?, ?, ?, ?, ?, ? FROM games WHERE id = ? AND archived_at IS NULL`,
-  ).bind(row.id, auth.playerId, surveyVersion, answersJson, commandId, now(), row.id).run();
+     SELECT ?, ?, ?, ?, ?, ? FROM games WHERE id = ? AND archived_at IS NULL
+       AND EXISTS (SELECT 1 FROM players WHERE game_id = games.id AND id = ? AND status <> 'removed')`,
+  ).bind(row.id, auth.playerId, surveyVersion, answersJson, commandId, now(), row.id, auth.playerId).run();
   const stored = await c.env.DB.prepare(
     `SELECT player_id, survey_version, answers_json, command_id
        FROM feedback
@@ -916,7 +930,10 @@ app.post("/api/player/games/:code/feedback", requireCsrf(), async (c) => {
     answers_json: string;
     command_id: string;
   }>();
-  if (!stored) throw new HttpError(409, "Feedback could not be saved; refresh and try again.", "feedback_conflict");
+  if (!stored) {
+    if ((await getPlayer(c.env.DB, row.id, auth.playerId))?.status === "removed") throw removedSeatError();
+    throw new HttpError(409, "Feedback could not be saved; refresh and try again.", "feedback_conflict");
+  }
   if (stored.player_id !== auth.playerId || stored.command_id !== commandId) {
     throw new HttpError(409, "Feedback was already submitted.", "feedback_already_submitted");
   }
@@ -979,7 +996,7 @@ app.get("/api/photos/:kind/:subject", async (c) => {
   if (role !== "host" && role !== "player") {
     throw new HttpError(400, "role must be host or player.", "invalid_request");
   }
-  const session = await readSession(c, role);
+  const session = await readSession(c, role, { id: gameId });
   if (!session) throw new HttpError(401, "Sign in is required.", "not_authenticated");
   if (role === "player" && session.gameId !== gameId) {
     throw new HttpError(404, "Photo not found.", "photo_not_found");

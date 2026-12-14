@@ -74,6 +74,7 @@ export interface NormalizedSnapshot {
   gifts: GiftView[];
   order: string[];
   orderIndex: number;
+  openingCalledPlayerId?: string;
   scheduledPlayerId?: string;
   nextScheduledPlayerId?: string;
   decisionPlayerId?: string;
@@ -257,6 +258,7 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
   const opening = asRecord(pick(state, "opening"));
   const round2 = asRecord(pick(state, "round2"));
   const round3 = asRecord(pick(state, "round3"));
+  const pendingDefense = asRecord(pick(hostState, "pendingDefense") ?? pick(state, "pendingDefense") ?? pick(round3, "pendingDefense"));
   const phaseHint = text(pick(game, "phase")) || text(pick(state, "phase")) || text(pick(raw, "phase"), "lobby");
   const archived = bool(pick(state, "archived"), bool(pick(game, "archived"), bool(pick(raw, "archived"))));
   const archivedAt = text(pick(state, "archivedAt")) || text(pick(game, "archivedAt")) || text(pick(raw, "archivedAt")) || undefined;
@@ -404,6 +406,7 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
     gifts,
     order: orderRaw.filter((v): v is string => typeof v === "string"),
     orderIndex: numeric(pick(initiative, "index", "orderIndex", "scheduledIndex"), -1),
+    openingCalledPlayerId: text(pick(opening, "calledPlayerId")) || undefined,
     scheduledPlayerId,
     nextScheduledPlayerId:
       text(pick(initiative, "nextScheduledPlayerId", "nextPlayerId")) || text(pick(state, "nextScheduledPlayerId")) || undefined,
@@ -414,9 +417,7 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
       .map((a) => (typeof a === "string" ? a : text(pick(asRecord(a), "type", "id", "action"))))
       .filter(Boolean),
     legalTargets: rawTargets.map(normalizeGift),
-    pendingDefense: Object.keys(asRecord(pick(hostState, "pendingDefense") ?? pick(state, "pendingDefense"))).length
-      ? asRecord(pick(hostState, "pendingDefense") ?? pick(state, "pendingDefense"))
-      : undefined,
+    pendingDefense: Object.keys(pendingDefense).length ? pendingDefense : undefined,
     recentEvents: asArray(pick(raw, "recentEvents", "events")).map(asRecord),
     ownPlayerId:
       text(pick(playerState, "playerId", "id")) || text(pick(own, "id", "playerId")) || undefined,

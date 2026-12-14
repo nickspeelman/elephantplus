@@ -6,7 +6,8 @@ export type DecisionId = string;
 export type ChainId = string;
 export type BoxColor = "red" | "blue";
 export type BoxContent = "good" | "zonk";
-export type HostSlotId = "host-a" | "host-b";
+export type PrizeHostSlotId = "host-a" | "host-b";
+export type HostSlotId = PrizeHostSlotId | `host-removed-${PlayerId}`;
 
 export const RULES_VERSION = "1.0" as const;
 
@@ -69,6 +70,7 @@ export interface PlayerState {
   normalizedName: string;
   pronouns: string;
   joinedAt: string;
+  removedAt?: string;
   tokens: number;
   poolSlotCount: number;
   status: PlayerStatus;
@@ -212,7 +214,7 @@ export interface SettlementState {
   poolWinnerId?: PlayerId;
   winningSlotId?: string;
   noWinnerReason?: "host-held-zonk" | "no-correct-pick";
-  chosenHostSlotId?: HostSlotId;
+  chosenHostSlotId?: PrizeHostSlotId;
   prizeGiftId?: GiftId;
   fallbackDisposition?: string;
 }
@@ -283,6 +285,9 @@ export interface JoinPlayerInput { commandId: CommandId; displayName: string; pr
 
 export type GameCommand =
   | { type: "SET_BOX_ASSIGNMENT"; commandId: CommandId; expectedVersion: number; zonkColor: BoxColor }
+  | { type: "RENAME_PLAYER"; commandId: CommandId; expectedVersion: number; playerId: PlayerId; name: string }
+  | { type: "RENAME_GIFT"; commandId: CommandId; expectedVersion: number; giftId: GiftId; name: string }
+  | { type: "REMOVE_PLAYER"; commandId: CommandId; expectedVersion: number; playerId: PlayerId }
   | { type: "START_OPENING"; commandId: CommandId; expectedVersion: number }
   | { type: "CALL_OPENING"; commandId: CommandId; expectedVersion: number }
   | { type: "CONFIRM_OPENING"; commandId: CommandId; expectedVersion: number; giftId: GiftId; revealedName: string }
@@ -298,7 +303,7 @@ export type GameCommand =
   | { type: "PAUSE_GAME"; commandId: CommandId; expectedVersion: number }
   | { type: "RESUME_GAME"; commandId: CommandId; expectedVersion: number }
   | { type: "REVEAL_BOXES"; commandId: CommandId; expectedVersion: number }
-  | { type: "CHOOSE_HOST_PRIZE"; commandId: CommandId; expectedVersion: number; slotId: HostSlotId }
+  | { type: "CHOOSE_HOST_PRIZE"; commandId: CommandId; expectedVersion: number; slotId: PrizeHostSlotId }
   | { type: "RECORD_FALLBACK"; commandId: CommandId; expectedVersion: number; disposition: string }
   | { type: "ANNOTATE_CORRECTION"; commandId: CommandId; expectedVersion: number; originalEventId: string; note: string };
 

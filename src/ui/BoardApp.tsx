@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Avatar, Person, QrJoin, WhiteElephantMark } from "./components";
+import { BoardTakeMoment, getRoomTakeStages, type BoardTakeStage } from "./BoardTakeMoment";
+import { Avatar, Person, QrJoin, SwapTokens, WhiteElephantMark } from "./components";
 import {
   asArray,
   asRecord,
@@ -11,6 +12,7 @@ import {
   settlementView,
   text,
   type NormalizedSnapshot,
+  type PlayerView,
   type PublicEventView,
 } from "./model";
 import { ArchivedGame, RoundDivider } from "./RoundDivider";
@@ -20,8 +22,6 @@ function eventLabel(event: PublicEventView): string {
   const type = event.type;
   const supplied = text(pick(event.data, "publicSummary", "summary", "message", "label"));
   if (supplied) return supplied;
-  if (type === "DEFENSE_ROLLED") return event.data.hit ? "Defensive lock offer!" : "No defensive lock — the swap goes through";
-  if (type === "DEFENSIVE_DECISION_RESOLVED") return event.data.choice === "lock" ? "The holder chooses Lock" : "The holder allows the swap";
   if (type === "GIFT_LOCKED") {
     const cause = text(event.data.cause);
     if (cause === "take") return "Take lock! The new holder keeps the gift";
@@ -30,10 +30,8 @@ function eventLabel(event: PublicEventView): string {
     if (cause === "pass") return "Pass and lock — the gift is final";
   }
   const labels: Record<string, string> = {
-    DEFENSIVE_DECISION_OFFERED: "The holder may take a defensive lock",
     SWAP_COMPLETED: "Swap complete",
     ROUND_2_SWAP_COMPLETED: "Swap complete",
-    LOCK_ODDS_CHANGED: "Lock odds changed",
     POOL_CLOSED: "The zonk pool is closed",
     BOXES_REVEALED: "The Mystery Boxes are revealed",
   };
@@ -41,15 +39,10 @@ function eventLabel(event: PublicEventView): string {
 }
 
 const roomEffects = new Set([
-  "GIFT_REVEALED", "ROUND_2_SWAP_COMPLETED", "TAKE_ATTEMPTED",
-  "DEFENSE_ROLLED", "DEFENSIVE_DECISION_RESOLVED", "SWAP_COMPLETED", "LOCK_ODDS_CHANGED", "GIFT_LOCKED", "POOL_CLOSED",
+  "GIFT_REVEALED", "ROUND_2_SWAP_COMPLETED", "SWAP_COMPLETED", "GIFT_LOCKED", "POOL_CLOSED",
 ]);
 
-function percent(value: unknown): string | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
-  const normalized = value >= 0 && value <= 1 ? value * 100 : value;
-  return `${normalized.toFixed(1)}%`;
-}
+type BoardMoment = { kind: "take"; stage: BoardTakeStage } | { kind: "event"; event: PublicEventView };
 
 function BoardLobby({ snapshot }: { snapshot: NormalizedSnapshot }) {
   const joinUrl = snapshot.joinUrl || (() => {
@@ -98,26 +91,15 @@ function BoardResult({ snapshot }: { snapshot: NormalizedSnapshot }) {
 }
 
 function BoardOutcome({ snapshot, event }: { snapshot: NormalizedSnapshot; event: PublicEventView }) {
-  const target = asRecord(event.data.target);
-  const giftId = event.giftId ?? text(target.giftId);
-  const gift = snapshot.gifts.find((item) => item.id === giftId);
+  const gift = snapshot.gifts.find((item) => item.id === event.giftId);
   const attacker = text(event.data.attackerId ?? event.data.actorId);
-  const defender = text(target.playerId ?? event.data.defenderId);
-  const defensiveOdds = percent(event.data.probability);
-  const roll = percent(event.data.roll);
   return (
     <div className="board-outcome" role="status">
       <strong>{eventLabel(event)}</strong>
-      {event.type === "TAKE_ATTEMPTED" && gift && (
-        <span>{playerName(snapshot, attacker)} tried to take {gift.name} from {defender ? playerName(snapshot, defender) : "the host"}.</span>
+      {(event.type === "SWAP_COMPLETED" || event.type === "ROUND_2_SWAP_COMPLETED") && gift && attacker && (
+        <span>{playerName(snapshot, attacker)} took {gift.name}.</span>
       )}
       {(event.type === "GIFT_REVEALED" || event.type === "GIFT_LOCKED") && gift && <span>{gift.name}</span>}
-      {event.type === "LOCK_ODDS_CHANGED" && event.beforeOdds !== undefined && event.afterOdds !== undefined && (
-        <span>{gift && `${gift.name} · `}{event.beforeOdds.toFixed(1)}% to <b>{event.afterOdds.toFixed(1)}%</b></span>
-      )}
-      {event.type === "DEFENSE_ROLLED" && defensiveOdds && roll && (
-        <span>{defensiveOdds} defensive lock odds · rolled {roll}</span>
-      )}
     </div>
   );
 }
@@ -129,16 +111,85 @@ const boardPhases: Record<string, string> = {
   reveal: "Mystery Box reveal",
 };
 
-function BoardPlay({ snapshot, event }: { snapshot: NormalizedSnapshot; event?: PublicEventView }) {
-  const decider = snapshot.players.find((player) => player.id === snapshot.decisionPlayerId);
-  const scheduled = snapshot.players.find((player) => player.id === snapshot.scheduledPlayerId);
+const boardIdleCues: Record<string, string> = {
+  round3: "Waiting for the next draw",
+  reveal: "Waiting for the Mystery Box reveal",
+};
+
+function BoardTurnOrder({ snapshot, shieldHolderId }: { snapshot: NormalizedSnapshot; shieldHolderId?: string }) {
+  const showTokens = snapshot.phase.toLowerCase() === "round2";
+  const players = new Map(snapshot.players.map((player) => [player.id, player]));
+  return (
+    <aside className="board-live__side" aria-labelledby="board-order-heading">
+      <h2 className="board-initiative__heading" id="board-order-heading">Turn order</h2>
+      <ol className="board-initiative__list" role="list">
+        {snapshot.order.map((id, index) => {
+          const current = id === snapshot.scheduledPlayerId;
+          return (
+            <li className="board-initiative__item" key={id} aria-current={current ? "step" : undefined}>
+              <span className="board-initiative__number" aria-hidden="true">{index + 1}</span>
+              <span className="board-initiative__name">{players.get(id)?.name ?? playerName(snapshot, id)}</span>
+              {id === shieldHolderId && <span className="board-initiative__shield" role="img" aria-label="Shielded">🛡️</span>}
+              {current && <strong className="board-initiative__current">Scheduled</strong>}
+              {showTokens && <SwapTokens count={players.get(id)?.tokens ?? 0} />}
+            </li>
+          );
+        })}
+      </ol>
+    </aside>
+  );
+}
+
+function BoardDraw({ tradingCount, awaitingDraw }: { tradingCount: number; awaitingDraw: PlayerView[] }) {
+  return (
+    <aside className="board-live__side" aria-labelledby="board-draw-heading">
+      <dl className="board-live__counts" aria-label="Round 3 counts">
+        <div className="board-live__count">
+          <dt>Still trading</dt>
+          <dd>{tradingCount}</dd>
+        </div>
+        <div className="board-live__count">
+          <dt>Still to draw</dt>
+          <dd>{awaitingDraw.length}</dd>
+        </div>
+      </dl>
+      <div className="board-initiative__heading-row">
+        <h2 className="board-initiative__heading" id="board-draw-heading">Awaiting draw</h2>
+        {awaitingDraw.length > 0 && <span>Draw weight</span>}
+      </div>
+      {awaitingDraw.length ? (
+        <ul className="board-initiative__list" role="list">
+          {awaitingDraw.map((player) => (
+            <li className="board-initiative__item" key={player.id}>
+              <span className="board-initiative__name">{player.name}</span>
+              {player.drawWeight !== undefined && (
+                <>
+                  <span className="sr-only">Draw weight</span>
+                  <span className="board-initiative__weight">{player.drawWeight.toFixed(2)}×</span>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : <p className="board-initiative__empty">No players awaiting a draw.</p>}
+    </aside>
+  );
+}
+
+function BoardPlay({ snapshot, moment }: { snapshot: NormalizedSnapshot; moment?: BoardMoment }) {
   const phase = snapshot.phase.toLowerCase();
-  const actorPrefix = decider && `${decider.name} (${decider.pronouns}), `;
-  const spokenPrompt = actorPrefix && snapshot.prompt.startsWith(actorPrefix)
-    ? `${snapshot.prompt.charAt(actorPrefix.length).toUpperCase()}${snapshot.prompt.slice(actorPrefix.length + 1)}`
-    : snapshot.prompt;
+  const activeId = phase === "opening" ? snapshot.openingCalledPlayerId : snapshot.decisionPlayerId;
+  const active = snapshot.players.find((player) => player.id === activeId);
+  const scheduled = snapshot.players.find((player) => player.id === snapshot.scheduledPlayerId);
+  const paused = snapshot.raw.paused === true;
+  const person = paused ? undefined : active ?? scheduled;
+  const heldGiftName = person && (snapshot.gifts.find((gift) => gift.id === person.giftId)?.name ?? person.giftName);
+  const personLabel = active ? "Acting now" : "Up next";
+  const idleCue = paused ? "Game paused" : boardIdleCues[phase] ?? "Waiting for the next player";
   const trading = snapshot.players.filter((player) => player.status === "trading");
   const awaitingDraw = trading.filter((player) => (player.drawStatus ?? player.passStatus) === "awaiting-draw");
+  const shieldGiftId = phase === "round2" ? text(asRecord(snapshot.raw.round2).shieldGiftId) : undefined;
+  const shield = shieldGiftId ? snapshot.gifts.find((gift) => gift.id === shieldGiftId) : undefined;
 
   return (
     <main className="board-live">
@@ -146,38 +197,45 @@ function BoardPlay({ snapshot, event }: { snapshot: NormalizedSnapshot; event?: 
         <p className="board-live__phase">{boardPhases[phase] ?? snapshot.phase}</p>
       </header>
       <div className="board-live__main">
-        <section className="board-live__call" aria-live="polite" aria-atomic="true">
-          {decider ? (
-            <>
-              <p className="board-live__label">Acting now</p>
-              <div className="board-live__person">
-                <Avatar player={decider} large />
-                <div>
-                  <h1>{decider.name}</h1>
-                  <p className="board-live__pronouns">{decider.pronouns}</p>
+        <div className="board-live__call">
+          <section aria-label={person ? personLabel : undefined} aria-live="polite" aria-atomic="true">
+            {person ? (
+              <>
+                <p className="board-live__label">{personLabel}</p>
+                <div className="board-live__person">
+                  <Avatar player={person} large />
+                  <div>
+                    <h1>{person.name}</h1>
+                    <p className="board-live__pronouns">{person.pronouns}</p>
+                  </div>
                 </div>
-              </div>
-              <p className="board-live__prompt">{spokenPrompt}</p>
-              {scheduled && scheduled.id !== decider.id && (
-                <p className="board-live__scheduled">Scheduled turn <strong>{scheduled.name}</strong></p>
-              )}
-            </>
-          ) : <h1 className="board-live__cue">{snapshot.prompt}</h1>}
-        </section>
-        {phase === "round3" && (
-          <dl className="board-live__counts" aria-label="Round 3 counts">
-            <div className="board-live__count">
-              <dt>Still trading</dt>
-              <dd>{trading.length}</dd>
-            </div>
-            <div className="board-live__count">
-              <dt>Still to draw</dt>
-              <dd>{awaitingDraw.length}</dd>
-            </div>
-          </dl>
-        )}
+                {snapshot.pendingDefense && <p className="board-live__defense">Defensive lock decision</p>}
+                {(heldGiftName || phase === "round2") && (
+                  <div className="board-live__details">
+                    {heldGiftName && <p className="board-live__gift"><span>Holding</span><strong>{heldGiftName}</strong></p>}
+                    {phase === "round2" && <SwapTokens count={person.tokens ?? 0} />}
+                  </div>
+                )}
+              </>
+            ) : <h1 className="board-live__cue">{idleCue}</h1>}
+            {scheduled && <p className="board-live__scheduled">Scheduled turn <strong>{scheduled.name}</strong></p>}
+          </section>
+          {moment?.kind === "take" && <BoardTakeMoment key={moment.stage.key} stage={moment.stage} />}
+        </div>
+        {phase === "round3"
+          ? <BoardDraw tradingCount={trading.length} awaitingDraw={awaitingDraw} />
+          : (phase === "opening" || phase === "round2") && snapshot.order.length > 0 && <BoardTurnOrder snapshot={snapshot} shieldHolderId={shield?.holderId} />}
       </div>
-      {event && <BoardOutcome key={event.key} snapshot={snapshot} event={event} />}
+      {(phase === "round2" || moment?.kind === "event") && (
+        <div className="board-live__footer">
+          {phase === "round2" && (
+            <div className="board-live__shield" role="status" aria-atomic="true">
+              {shield && <><span aria-hidden="true">🛡️</span><span>Shield moved to <strong>{shield.holderName}</strong> · {shield.name}</span></>}
+            </div>
+          )}
+          {moment?.kind === "event" && <BoardOutcome key={moment.event.key} snapshot={snapshot} event={moment.event} />}
+        </div>
+      )}
     </main>
   );
 }
@@ -185,15 +243,15 @@ function BoardPlay({ snapshot, event }: { snapshot: NormalizedSnapshot; event?: 
 export default function BoardApp() {
   const [gameId, setGameId] = useState(() => gameFromSearch());
   const [snapshot, setSnapshot] = useState<NormalizedSnapshot>();
-  const [eventQueue, setEventQueue] = useState<PublicEventView[]>([]);
-  const [currentEvent, setCurrentEvent] = useState<PublicEventView>();
+  const [momentQueue, setMomentQueue] = useState<BoardMoment[]>([]);
+  const [currentMoment, setCurrentMoment] = useState<BoardMoment>();
   const [lastMessage, setLastMessage] = useState<number>();
   const [clock, setClock] = useState(Date.now());
   const channelRef = useRef<BroadcastChannel | undefined>(undefined);
   const gameIdRef = useRef(gameId);
   const seenEventKeys = useRef(new Set<string>());
   const eventCursor = useRef(0);
-  const knownSnapshot = useRef<{ version: number; cursor: number } | undefined>(undefined);
+  const knownSnapshot = useRef<NormalizedSnapshot | undefined>(undefined);
   const promptKey = useRef("");
   const dividerVisible = useRef(false);
   const archivedVisible = useRef(false);
@@ -222,12 +280,12 @@ export default function BoardApp() {
         if (next.id !== nextGameId) return;
         seenEventKeys.current.clear();
         eventCursor.current = next.eventCursor;
-        knownSnapshot.current = { version: next.version, cursor: next.eventCursor };
+        knownSnapshot.current = next;
         promptKey.current = "";
         dividerVisible.current = Boolean(next.roundDivider);
         archivedVisible.current = next.archived;
-        setCurrentEvent(undefined);
-        setEventQueue([]);
+        setCurrentMoment(undefined);
+        setMomentQueue([]);
         setSnapshot(next);
         setLastMessage(Date.now());
         const url = new URL(window.location.href);
@@ -243,32 +301,34 @@ export default function BoardApp() {
         if (message.replacement !== true && next.phase !== "lobby" && knownSnapshot.current && next.version > knownSnapshot.current.version + 1) {
           channel.postMessage({ type: "request-snapshot", gameId });
         }
-        knownSnapshot.current = { version: next.version, cursor: next.eventCursor };
+        knownSnapshot.current = next;
         if (message.replacement === true) {
           eventCursor.current = next.eventCursor;
           seenEventKeys.current.clear();
-          setCurrentEvent(undefined);
-          setEventQueue([]);
+          setCurrentMoment(undefined);
+          setMomentQueue([]);
         }
         if (dividerVisible.current !== Boolean(next.roundDivider)) {
-          setCurrentEvent(undefined);
-          setEventQueue([]);
+          setCurrentMoment(undefined);
+          setMomentQueue([]);
         }
         dividerVisible.current = Boolean(next.roundDivider);
         if (archivedVisible.current !== next.archived) {
-          setCurrentEvent(undefined);
-          setEventQueue([]);
+          setCurrentMoment(undefined);
+          setMomentQueue([]);
         }
         archivedVisible.current = next.archived;
         const nextPromptKey = `${next.version}:${next.decisionPlayerId ?? ""}:${next.prompt}`;
         if (promptKey.current && promptKey.current !== nextPromptKey) {
-          setCurrentEvent(undefined);
-          setEventQueue([]);
+          setCurrentMoment(undefined);
+          setMomentQueue([]);
         }
         promptKey.current = nextPromptKey;
         setSnapshot(next);
         setLastMessage(Date.now());
       } else if (message.type === "events") {
+        const current = knownSnapshot.current;
+        if (!current || (typeof message.version === "number" && message.version !== current.version)) return;
         const additions = asArray(message.events)
           .map(normalizePublicEvent)
           .sort((left, right) => (left.sequence ?? Number.MAX_SAFE_INTEGER) - (right.sequence ?? Number.MAX_SAFE_INTEGER))
@@ -277,12 +337,22 @@ export default function BoardApp() {
             if (seenEventKeys.current.has(event.key)) return false;
             seenEventKeys.current.add(event.key);
             if (event.sequence !== undefined) eventCursor.current = Math.max(eventCursor.current, event.sequence);
-            return roomEffects.has(event.type);
+            return true;
           });
-        if (additions.length) setEventQueue((current) => [...current, ...additions].slice(-24));
+        const takeStages = getRoomTakeStages(current, additions);
+        const takeKeys = new Set(takeStages.map((stage) => stage.key));
+        const hasIncrease = takeStages.some((stage) => stage.kind === "increase");
+        const moments: BoardMoment[] = [
+          ...takeStages.map((stage) => ({ kind: "take" as const, stage })),
+          ...additions.filter((event) => roomEffects.has(event.type)
+            && !takeKeys.has(event.key)
+            && !(event.type === "SWAP_COMPLETED" && hasIncrease))
+            .map((event) => ({ kind: "event" as const, event })),
+        ];
+        if (moments.length) setMomentQueue((queue) => [...queue, ...moments].slice(-24));
         setLastMessage(Date.now());
       } else if (message.type === "heartbeat") {
-        if (!knownSnapshot.current || Number(message.version) !== knownSnapshot.current.version || Number(message.eventCursor) > knownSnapshot.current.cursor) {
+        if (!knownSnapshot.current || Number(message.version) !== knownSnapshot.current.version || Number(message.eventCursor) > knownSnapshot.current.eventCursor) {
           channel.postMessage({ type: "request-snapshot", gameId });
         }
         setLastMessage(Date.now());
@@ -294,16 +364,17 @@ export default function BoardApp() {
   }, [gameId]);
 
   useEffect(() => {
-    if (currentEvent || !eventQueue.length || snapshot?.roundDivider || snapshot?.archived) return;
-    setCurrentEvent(eventQueue[0]);
-    setEventQueue((current) => current.slice(1));
-  }, [currentEvent, eventQueue, snapshot?.roundDivider, snapshot?.archived]);
+    if (currentMoment || !momentQueue.length || snapshot?.roundDivider || snapshot?.archived) return;
+    setCurrentMoment(momentQueue[0]);
+    setMomentQueue((queue) => queue.slice(1));
+  }, [currentMoment, momentQueue, snapshot?.roundDivider, snapshot?.archived]);
 
   useEffect(() => {
-    if (!currentEvent) return;
-    const timer = window.setTimeout(() => setCurrentEvent(undefined), reducedMotion ? 550 : 1_350);
+    if (!currentMoment) return;
+    const duration = currentMoment.kind === "take" ? currentMoment.stage.durationMs : 1_350;
+    const timer = window.setTimeout(() => setCurrentMoment(undefined), reducedMotion ? Math.min(duration, 800) : duration);
     return () => window.clearTimeout(timer);
-  }, [currentEvent, reducedMotion]);
+  }, [currentMoment, reducedMotion]);
 
   const connected = Boolean(lastMessage && clock - lastMessage < 15_000);
   if (!gameId) return <div className="board-error"><h1>Room board needs a game ID</h1><p>Open this window from the host console.</p></div>;
@@ -322,7 +393,7 @@ export default function BoardApp() {
         : snapshot.archived ? <ArchivedGame presentation />
           : snapshot.roundDivider ? <RoundDivider round={snapshot.roundDivider.nextRound} message={snapshot.roundDivider.message} presentation />
             : snapshot.phase.toLowerCase() === "lobby" ? <BoardLobby snapshot={snapshot} />
-              : <BoardPlay snapshot={snapshot} event={currentEvent} />}
+              : <BoardPlay snapshot={snapshot} moment={currentMoment} />}
       {!connected && <span className="connection-pill connection-pill--stale" role="status">Showing last known state</span>}
     </div>
   );

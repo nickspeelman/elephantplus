@@ -20,7 +20,8 @@ export function poolFavoritePlayerIds(state: GameState): PlayerId[] {
   const counts = new Map<PlayerId, number>();
   for (const slots of Object.values(state.pool.slotsByPlayer)) {
     for (const slot of slots) {
-      if (slot.targetPlayerId && state.players[slot.targetPlayerId]?.status === "trading") {
+      const target = slot.targetPlayerId && state.players[slot.targetPlayerId];
+      if (slot.targetPlayerId && !state.players[slot.bettorId]?.removedAt && target && target.status === "trading" && !target.removedAt) {
         counts.set(slot.targetPlayerId, (counts.get(slot.targetPlayerId) ?? 0) + 1);
       }
     }
@@ -189,7 +190,7 @@ export function getPlayerProjection(
   asOf = new Date().toISOString(),
 ): Record<string, unknown> {
   const player = state.players[playerId];
-  if (!player) throw new Error("Unknown player.");
+  if (!player || player.removedAt) throw new Error("Unknown player.");
   const revealedBoxContents: Partial<Record<BoxColor, string>> = {};
   if (state.settlement?.revealed && state.boxContents) {
     revealedBoxContents.red = state.boxContents.red;

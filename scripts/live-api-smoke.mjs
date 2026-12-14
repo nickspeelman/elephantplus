@@ -141,6 +141,19 @@ async function hostCommand(type, payload = {}, fixedCommandId) {
 
 const boxSetupPath = `/api/host/games/${gameId}/box-setup`;
 const commandPath = `/api/host/games/${gameId}/commands`;
+const renamePlayerPayload = { playerId: players[0].id, name: "Maja" };
+await players[0].client.request(commandPath, {
+  json: { commandId: commandId("unauthorized-rename"), expectedGameVersion: hostEnvelope.snapshot.game.version, type: "RENAME_PLAYER", payload: renamePlayerPayload },
+  expectStatus: 401,
+});
+const renamed = await hostCommand("RENAME_PLAYER", renamePlayerPayload);
+assert(renamed.envelope.publicBoard.players.some(player => player.id === players[0].id && player.name === "Maja"), "corrected name reaches the same seat on the room board");
+const renamedSeat = (await players[0].client.request(`/api/player/games/${gameCode}/snapshot`)).body.snapshot;
+assert(renamedSeat.player.playerId === players[0].id && renamedSeat.players.some(player => player.id === players[0].id && player.displayName === "Maja"), "a player sees the corrected name and keeps their seat");
+await hostCommand("RENAME_PLAYER", { playerId: players[1].id, name: "Maya" });
+await hostCommand("RENAME_PLAYER", { playerId: players[1].id, name: "Lee" });
+await hostCommand("RENAME_PLAYER", { playerId: players[0].id, name: "Maya" });
+
 const unopenedSetup = await host.request(boxSetupPath, { method: "POST" });
 assert(unopenedSetup.body.assigned === false, "new lobby has no random box assignment");
 await players[0].client.request(boxSetupPath, { method: "POST", expectStatus: 401 });
@@ -190,15 +203,19 @@ await new Client().request("/api/player/recover", {
 checks.push("single-use seat recovery");
 
 for (let index = 0; index < playerNames.length; index += 1) {
-  const callId = index === 0 ? commandId("call-opening-retry") : undefined;
-  const called = await hostCommand("CALL_OPENING", {}, callId);
-  if (index === 0) {
-    const retried = (await host.request(`/api/host/games/${gameId}/commands`, { json: called.body })).body;
-    assert(retried.snapshot.game.version === called.envelope.snapshot.game.version, "duplicate command returns original result");
-  }
+  const opening = hostEnvelope.publicBoard.opening;
+  assert(opening.calledPlayerId && opening.calledPlayerId === opening.order[index], "scheduled opener is already called");
   const wrapped = hostEnvelope.snapshot.gifts.find((gift) => gift.holder?.kind === "wrapped");
   assert(wrapped, "wrapped gift remains for opener");
-  await hostCommand("CONFIRM_OPENING", { giftId: wrapped.id, revealedName: ["Lamp", "Puzzle", "Blanket"][index] ?? `Wrapped surprise ${index + 1}` });
+  const confirmed = await hostCommand("CONFIRM_OPENING", {
+    giftId: wrapped.id,
+    revealedName: ["Lamp", "Puzzle", "Blanket"][index] ?? `Wrapped surprise ${index + 1}`,
+  });
+  if (index === 0) {
+    const retried = (await host.request(`/api/host/games/${gameId}/commands`, { json: confirmed.body })).body;
+    assert(retried.snapshot.game.version === confirmed.envelope.snapshot.game.version, "duplicate confirmation returns original result");
+    assert(retried.publicBoard.opening.calledPlayerId === opening.order[index + 1], "retry keeps the same next opener");
+  }
 }
 assert(hostEnvelope.publicBoard.roundDivider?.nextRound === 2, "Round 2 divider follows the last opening");
 await hostCommand("START_ROUND_2");
@@ -282,6 +299,12 @@ assert(feedback.body.snapshot.feedbackSubmitted === true || feedback.body.snapsh
 
 await hostCommand("RECORD_FALLBACK", { disposition: "Host will raffle the remaining prizes." });
 assert(hostEnvelope.snapshot.game.phase === "finished", "settlement finished");
+const giftForCorrection = hostEnvelope.publicBoard.gifts.find(gift => gift.kind === "ordinary");
+assert(giftForCorrection, "an opened gift is available for correction");
+await hostCommand("RENAME_GIFT", { giftId: giftForCorrection.id, name: `${giftForCorrection.name} (corrected)` });
+const correctedGift = hostEnvelope.publicBoard.gifts.find(gift => gift.id === giftForCorrection.id);
+assert(correctedGift?.name.endsWith(" (corrected)") && correctedGift.holderId === giftForCorrection.holderId, "the room board sees the corrected gift name and original holding");
+checks.push("host-only name corrections, stable seats, and mirrored player names");
 const exported = (await host.request(`/api/host/games/${gameId}/export`)).body;
 const privateValues = new Set([...playerNames, ...pronouns]);
 const privateKeys = new Set(["pronouns", "normalizedName", "tokenDigest", "csrfDigest", "rng_seed", "rngSeed", "joinNonce", "jpeg"]);
@@ -333,5 +356,110 @@ const archivedHistory = (await host.request(`/api/host/games/${archiveLobby.id}/
 assert(archivedHistory.events.filter((event) => event.type === "GAME_ARCHIVED").length === 1 && !archivedHistory.settlement, "the archived export records one closure without a settlement");
 assert((await replayExport(archivedHistory)).eventCount === archivedHistory.events.length, "the archived history can still be replayed");
 checks.push("typed confirmation, concurrent replacement retries, and archived history");
+
+let removalGame = (await host.request(`/api/host/games/${replacement.id}/snapshot`)).body;
+const removalCommands = `/api/host/games/${replacement.id}/commands`;
+const removalPlayerPath = `/api/player/games/${replacement.code}`;
+async function removalCommand(type, payload = {}) {
+  removalGame = (await host.request(removalCommands, {
+    json: { commandId: commandId(type.toLowerCase()), expectedGameVersion: removalGame.snapshot.game.version, type, payload },
+  })).body;
+  return removalGame;
+}
+async function removalGuest(name) {
+  const client = new Client();
+  const json = { commandId: commandId("removal-guest"), joinNonce: randomUUID(), name, pronouns: "they/them" };
+  const joined = (await client.request(`${removalPlayerPath}/join`, { json, csrf: false })).body;
+  return { client, json, id: joined.snapshot.player.playerId };
+}
+async function recoveryTokenFor(id) {
+  const result = (await host.request(`/api/host/games/${replacement.id}/players/${id}/recovery-links`, {
+    json: { commandId: commandId("removal-recovery") },
+  })).body;
+  return new URLSearchParams(new URL(result.recoveryUrl).hash.slice(1)).get("recover");
+}
+
+const formerGuest = await removalGuest("Rowan");
+const priorRecovery = await recoveryTokenFor(formerGuest.id);
+const recoveredGuest = new Client();
+await recoveredGuest.request("/api/player/recover", { json: { gameCode: replacement.code, token: priorRecovery }, csrf: false });
+const revokedRecovery = await recoveryTokenFor(formerGuest.id);
+removalGame = (await host.request(`/api/host/games/${replacement.id}/snapshot`)).body;
+await recoveredGuest.request(removalCommands, {
+  json: { commandId: commandId("guest-removal"), expectedGameVersion: removalGame.snapshot.game.version, type: "REMOVE_PLAYER", payload: { playerId: formerGuest.id } },
+  expectStatus: 401,
+});
+await removalCommand("REMOVE_PLAYER", { playerId: formerGuest.id });
+for (const client of [formerGuest.client, recoveredGuest, recoveredGuest]) {
+  const disconnected = await client.request(`${removalPlayerPath}/snapshot`, { expectStatus: 410 });
+  assert(disconnected.body.code === "player_removed", "revoked and refreshed player sessions identify a removed seat");
+}
+await recoveredGuest.request(`${removalPlayerPath}/join`, { json: formerGuest.json, expectStatus: 410, csrf: false });
+await new Client().request("/api/player/recover", { json: { gameCode: replacement.code, token: revokedRecovery }, expectStatus: 410, csrf: false });
+await host.request(`/api/host/games/${replacement.id}/players/${formerGuest.id}/recovery-links`, {
+  json: { commandId: commandId("new-link-for-removed-seat") }, expectStatus: 404,
+});
+const nextInvite = (await host.request("/api/host/games", { json: { commandId: commandId("removal-followup-game") } })).body.snapshot.game;
+const nextPlayerPath = `/api/player/games/${nextInvite.code}`;
+const differentGame = await recoveredGuest.request(`${nextPlayerPath}/snapshot`, { expectStatus: 401 });
+assert(differentGame.body.code === "not_authenticated", "a removed seat can open another game's invitation on the same browser");
+const joinedNext = (await recoveredGuest.request(`${nextPlayerPath}/join`, {
+  json: { commandId: commandId("removal-followup-join"), joinNonce: randomUUID(), name: formerGuest.json.name, pronouns: formerGuest.json.pronouns },
+  csrf: false,
+})).body;
+assert(joinedNext.snapshot.player.playerId !== formerGuest.id, "joining from the same browser creates a valid seat in the new game");
+await recoveredGuest.request(`${nextPlayerPath}/snapshot`);
+
+const removedInRound2 = await removalGuest("Rowan");
+const removedInRound3 = await removalGuest("Alex");
+const remainingFirst = await removalGuest("Jamie");
+const remainingSecond = await removalGuest("Quinn");
+assert(removedInRound2.id !== formerGuest.id, "a new valid join with the name of a removed seat gets a distinct seat");
+removalGame = (await host.request(`/api/host/games/${replacement.id}/snapshot`)).body;
+await removalCommand("SET_BOX_ASSIGNMENT", { zonkColor: "blue" });
+await removalCommand("START_OPENING");
+while (!removalGame.publicBoard.roundDivider) {
+  const wrapped = removalGame.publicBoard.gifts.find(gift => gift.holder?.kind === "wrapped");
+  assert(wrapped, "an opener has a wrapped gift available");
+  await removalCommand("CONFIRM_OPENING", { giftId: wrapped.id, revealedName: `Opening ${wrapped.name}` });
+}
+await removalCommand("START_ROUND_2");
+const hostGiftId = removalGame.publicBoard.gifts.find(gift => gift.holderId === removedInRound2.id)?.id;
+assert(hostGiftId, "the departing player holds an opened gift");
+await removalCommand("REMOVE_PLAYER", { playerId: removedInRound2.id });
+const hostGift = removalGame.publicBoard.gifts.find(gift => gift.id === hostGiftId);
+const removedHostSlot = hostGift?.holder?.slotId;
+assert(hostGift?.holder?.kind === "host" && hostGift.state === "Unavailable", "the gift becomes a host gift and waits for Round 3");
+assert(removedHostSlot === `host-removed-${removedInRound2.id}`, "the additional host slot belongs to the departed seat");
+assert(!removalGame.publicBoard.players.some(player => player.id === removedInRound2.id), "removed seats leave the board roster");
+while (!removalGame.publicBoard.roundDivider) await removalCommand("ROUND_2_PASS");
+await removalCommand("START_ROUND_3");
+for (const [bettor, target] of [[remainingFirst, remainingSecond], [removedInRound3, remainingSecond], [remainingSecond, removedInRound3]]) {
+  await bettor.client.request(`${removalPlayerPath}/pool/0`, { method: "PUT", json: { commandId: commandId("removal-pick"), targetPlayerId: target.id } });
+}
+await removalCommand("REMOVE_PLAYER", { playerId: removedInRound3.id });
+const firstAfterRemoval = await remainingFirst.client.request(`${removalPlayerPath}/snapshot`);
+const secondAfterRemoval = await remainingSecond.client.request(`${removalPlayerPath}/snapshot`);
+assert(firstAfterRemoval.body.snapshot.pool.slots[0].targetPlayerId === remainingSecond.id, "the outgoing pick clears only its actual slot and leaves another bettor's pick intact");
+assert(!secondAfterRemoval.body.snapshot.pool.slots[0].targetPlayerId, "picks targeting the removed player are cleared");
+await removedInRound3.client.request(`${removalPlayerPath}/pool/0`, { method: "PUT", json: { commandId: commandId("removed-pick"), targetPlayerId: remainingFirst.id }, expectStatus: 410 });
+await removalCommand("DRAW_ROUND_3");
+assert(removalGame.snapshot.host.legalTargets.some(gift => gift.giftId === hostGiftId && gift.slotId === removedHostSlot), "the extra host gift is a legal Round 3 target");
+await removalCommand("ROUND_3_TAKE", { targetGiftId: hostGiftId });
+assert(removalGame.publicBoard.gifts.find(gift => gift.id === hostGiftId)?.holder?.kind === "player", "the exchange moves the extra host gift into play");
+for (let action = 0; removalGame.snapshot.game.phase === "round3" && action < 12; action += 1) {
+  const legalActions = removalGame.snapshot.host.legalActions;
+  if (legalActions.includes("DRAW_ROUND_3")) await removalCommand("DRAW_ROUND_3");
+  else if (legalActions.includes("PASS_AND_LOCK")) await removalCommand("PASS_AND_LOCK");
+  else throw new Error(`Unexpected host action after removal: ${JSON.stringify(legalActions)}`);
+}
+assert(removalGame.snapshot.game.phase === "reveal", "the exchange can finish after a player leaves");
+await removalCommand("REVEAL_BOXES");
+await removalCommand("RECORD_FALLBACK", { disposition: "Host kept the remaining prizes." });
+const removalHistory = (await host.request(`/api/host/games/${replacement.id}/export`)).body;
+assert(removalHistory.lookup.players.length === 5, "historical seat pseudonyms include all departed players");
+assert(!JSON.stringify(removalHistory).includes(removedHostSlot), "the history aliases departing-seat host slot IDs consistently");
+assert(removalHistory.replayVerification.poolMatches && (await replayExport(removalHistory)).poolMatches, "removed-player holdings and pool priority replay correctly");
+checks.push("removed-seat authentication, recovery revocation, host trades, and pool replay");
 
 console.log(`ELEPHANT+ live API smoke passed: ${checks.join("; ")}.`);

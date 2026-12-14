@@ -216,14 +216,32 @@
 }
 
 .host-answer .opening-controls {
+  display: grid;
   justify-items: start;
   gap: 0.65rem;
 }
 
-.host-answer .opening-controls > label,
-.host-answer .opening-controls > .inline-form {
+.host-answer .opening-controls > label {
   width: 100%;
 }
+
+.host-name-editor {
+  min-width: 0;
+  color: var(--muted);
+}
+
+.host-name-editor > summary {
+  padding-block: 0.3rem;
+  color: var(--blue);
+  cursor: pointer;
+  font-weight: 750;
+}
+
+.host-name-editor .stack-form {
+  padding-block: 0.45rem 0.7rem;
+}
+
+.host-name-editor button { justify-self: start; }
 
 .host-decision-workspace,
 .host-targets,

@@ -76,19 +76,32 @@ function toEventDraft(raw: Record<string, unknown>): EventDraft {
   };
 }
 
-function replayPool(events: Record<string, unknown>[]): Record<string, Array<Record<string, unknown>>> {
+export function replayPool(events: Record<string, unknown>[]): Record<string, Array<Record<string, unknown>>> {
   const slots = new Map<string, Record<string, unknown>>();
+  const slotIndexes = new Map<string, number>();
   for (const event of events) {
     const type = String(event.type ?? "");
     const data = event.data && typeof event.data === "object" ? event.data as Record<string, unknown> : {};
+    if (type === "POOL_SLOTS_CREATED") {
+      const slotsByPlayer = record(data.slotsByPlayer, "The pool slots could not be reconstructed.");
+      for (const seats of Object.values(slotsByPlayer)) {
+        if (!Array.isArray(seats)) continue;
+        for (const seat of seats) {
+          if (typeof seat?.id === "string" && Number.isSafeInteger(seat.index)) {
+            slotIndexes.set(seat.id, seat.index);
+          }
+        }
+      }
+      continue;
+    }
+    const bettorId = optionalString(data.bettorId) ?? optionalString(event.affectedPlayerId);
+    const slotId = optionalString(data.slotId);
+    const slotIndex = typeof data.slotIndex === "number" ? data.slotIndex : slotId ? slotIndexes.get(slotId) : undefined;
     if (["POOL_PICK_CHANGED", "POOL_PICK_SET", "POOL_PICK_CLEARED"].includes(type)) {
-      const bettorId = optionalString(data.bettorId) ?? optionalString(event.affectedPlayerId);
-      const slotIndex = typeof data.slotIndex === "number"
-        ? data.slotIndex
-        : typeof data.slotId === "string" ? Number(data.slotId.match(/(\d+)$/u)?.[1]) : Number.NaN;
-      if (!bettorId || !Number.isSafeInteger(slotIndex)) continue;
-      slots.set(`${bettorId}:${slotIndex}`, {
-        index: slotIndex,
+      const index = slotIndex ?? Number(slotId?.match(/(\d+)$/u)?.[1]);
+      if (!bettorId || !Number.isSafeInteger(index)) continue;
+      slots.set(`${bettorId}:${index}`, {
+        index,
         bettorId,
         targetPlayerId: optionalString(data.targetPlayerId),
         placedAt: optionalString(data.placedAt),
@@ -99,7 +112,9 @@ function replayPool(events: Record<string, unknown>[]): Record<string, Array<Rec
     if (["POOL_PICK_INVALIDATED", "POOL_TARGET_INVALIDATED"].includes(type)) {
       const target = optionalString(data.targetPlayerId) ?? optionalString(event.affectedPlayerId);
       for (const [key, slot] of slots) {
-        if (target && slot.targetPlayerId === target) {
+        const exactSlot = type === "POOL_PICK_INVALIDATED" && bettorId && slotIndex !== undefined
+          ? key === `${bettorId}:${slotIndex}` : true;
+        if (exactSlot && target && slot.targetPlayerId === target) {
           slots.set(key, { ...slot, targetPlayerId: undefined, placedAt: undefined, prioritySequence: undefined });
         }
       }
@@ -107,6 +122,7 @@ function replayPool(events: Record<string, unknown>[]): Record<string, Array<Rec
   }
   const result: Record<string, Array<Record<string, unknown>>> = {};
   for (const slot of slots.values()) (result[String(slot.bettorId)] ??= []).push(slot);
+  for (const playerSlots of Object.values(result)) playerSlots.sort((left, right) => Number(left.index) - Number(right.index));
   return result;
 }
 

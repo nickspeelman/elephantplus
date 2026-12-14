@@ -3,7 +3,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { createMiddleware } from "hono/factory";
 import { randomId, randomToken, sha256 } from "./crypto";
 import type { AuthRole, AuthSession, Env, Variables } from "./types";
-import { HttpError } from "./types";
+import { HttpError, removedSeatError } from "./types";
 
 type AppContext = Context<{ Bindings: Env; Variables: Variables }>;
 
@@ -12,7 +12,9 @@ interface SessionRow {
   token_digest: string;
   role: AuthRole;
   game_id: string | null;
+  game_code: string | null;
   player_id: string | null;
+  player_status: string | null;
   session_generation: number | null;
   csrf_token: string;
   csrf_digest: string;
@@ -113,23 +115,30 @@ export function clearSessionCookie(c: AppContext, role: AuthRole): void {
   });
 }
 
-export async function readSession(c: AppContext, role: AuthRole): Promise<AuthSession | null> {
+export async function readSession(c: AppContext, role: AuthRole, game?: { id: string } | { code: string }): Promise<AuthSession | null> {
   const token = getCookie(c, cookieName(c.env, role));
   if (!token) return null;
   const digest = await sha256(token);
   const row = await c.env.DB.prepare(
-    `SELECT s.id, s.token_digest, s.role, s.game_id, s.player_id, s.session_generation,
+    `SELECT s.id, s.token_digest, s.role, s.game_id, g.code AS game_code, s.player_id, p.status AS player_status, s.session_generation,
             s.csrf_token, s.csrf_digest, s.expires_at
        FROM auth_sessions s
+       LEFT JOIN games g ON s.game_id = g.id
        LEFT JOIN players p
          ON s.game_id = p.game_id AND s.player_id = p.id
-      WHERE s.token_digest = ? AND s.role = ? AND s.revoked_at IS NULL
+      WHERE s.token_digest = ? AND s.role = ?
         AND s.expires_at > ?
-        AND (s.role = 'host' OR p.session_generation = s.session_generation)`,
+        AND ((s.revoked_at IS NULL AND (s.role = 'host' OR p.session_generation = s.session_generation))
+             OR (s.role = 'player' AND p.status = 'removed'))`,
   )
     .bind(digest, role, new Date().toISOString())
     .first<SessionRow>();
   if (!row) return null;
+  if (row.player_status === "removed") {
+    const sameGame = game && ("id" in game ? row.game_id === game.id : row.game_code === game.code.trim().toUpperCase());
+    if (sameGame) throw removedSeatError();
+    return null;
+  }
   return {
     id: row.id,
     tokenDigest: row.token_digest,
@@ -145,7 +154,8 @@ export async function readSession(c: AppContext, role: AuthRole): Promise<AuthSe
 
 export function requireRole(role: AuthRole) {
   return createMiddleware<{ Bindings: Env; Variables: Variables }>(async (c, next) => {
-    const session = await readSession(c, role);
+    const gameCode = role === "player" ? c.req.param("code") : undefined;
+    const session = await readSession(c, role, gameCode ? { code: gameCode } : undefined);
     if (!session) throw new HttpError(401, "Sign in is required.", "not_authenticated");
     c.set("auth", session);
     await next();

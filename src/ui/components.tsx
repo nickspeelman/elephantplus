@@ -209,8 +209,13 @@ function LockOddsExplanation({ gift }: { gift?: GiftView }) {
     <>
       <p><b>Lock Odds</b> is the gift’s current chance of producing a defensive lock offer when an eligible player tries to take it.</p>
       <p><b>Defensive Lock</b> shows that offer chance for the current target. If offered, the holder chooses <b>Lock</b> or <b>Allow swap</b>.</p>
-      <p><b>Take Lock</b> is the chance the gift automatically locks with the taker after a completed swap. It applies only if the swap goes through.</p>
-      <p>Read each percentage separately.</p>
+      <p><b>Take Lock</b> is the chance the gift reaches 100% and locks with the taker if the swap goes through.</p>
+      <ul>
+        <li><b>After a successful take:</b> the gift taken from another player gains lock odds by a random amount. Repeated takes of that gift and longer chains make the increases bigger.</li>
+        <li><b>At the end of the turn:</b> most of the increase from that chain wears off. Unlocked gifts in players’ hands keep a small share.</li>
+        <li><b>After a full pass through the order:</b> unlocked gifts in players’ hands gain lock odds. A gift that hits 100% locks with its holder. That’s a <b>cycle lock</b>.</li>
+      </ul>
+      <p>Gifts that were taken more often when available in Round 2 start with lower odds and build them more slowly.</p>
     </>
   );
 }
@@ -333,6 +338,7 @@ export function GiftRows({
   phase?: string;
 }) {
   const visibleGifts = giftsForPhase(gifts, phase);
+  const showOpeningStatus = !selectable && phase?.toLowerCase() === "opening";
   const hasLockOdds = visibleGifts.some((gift) => !gift.isBox && (
     gift.lockOdds !== undefined || gift.defensiveLockOdds !== undefined || gift.takeLockOdds !== undefined
   ));
@@ -347,6 +353,11 @@ export function GiftRows({
       {visibleGifts.map((gift) => {
         const rowClass = gift.photoUrl ? "gift-row gift-row--with-photo" : "gift-row";
         const available = giftIsAvailable(gift);
+        const unopened = showOpeningStatus && gift.holderKind === "wrapped";
+        const status = showOpeningStatus
+          ? (unopened ? "Unopened" : "Opened")
+          : (available ? "Available" : "Unavailable");
+        const statusClass = showOpeningStatus ? "status-chip" : `status-chip status-chip--${available ? "available" : "unavailable"}`;
         const shielded = /shield/i.test(gift.state);
         const unavailableReason = available ? undefined : giftUnavailableReason(gift);
         const hasOdds = !gift.isBox && (
@@ -359,14 +370,12 @@ export function GiftRows({
           <>
             <div className="gift-row__name">
               <strong>{gift.name}</strong>
-              {onHolderSelect && gift.holderId && !selectable
+              {!unopened && (onHolderSelect && gift.holderId && !selectable
                 ? <button className="row-link" type="button" onClick={() => onHolderSelect(gift)}>{gift.holderName}</button>
-                : <span>{gift.holderName}</span>}
+                : <span>{gift.holderName}</span>)}
             </div>
             <div className="gift-row__state">
-              <span className={`status-chip ${available ? "status-chip--available" : "status-chip--unavailable"}`}>
-                {available ? "Available" : "Unavailable"}
-              </span>
+              <span className={statusClass}>{status}</span>
               {shielded && (
                 <span className="gift-shield" role="img" aria-label={unavailableReason ?? "Shielded"} title={unavailableReason ?? "Shielded"}>🛡️</span>
               )}
@@ -399,6 +408,7 @@ export function GiftRows({
 
 export function PlayerRows({
   players,
+  heldGifts,
   drawRoster = players,
   showDrawWeight = false,
   ownPlayerId,
@@ -406,43 +416,56 @@ export function PlayerRows({
   onGiftSelect,
 }: {
   players: PlayerView[];
+  heldGifts?: GiftView[];
   drawRoster?: PlayerView[];
   showDrawWeight?: boolean;
   ownPlayerId?: string;
   phase: string;
   onGiftSelect?: (player: PlayerView) => void;
 }) {
+  const round = phase.toLowerCase();
+  const giftById = new Map(heldGifts?.map((gift) => [gift.id, gift]));
+  const showOpeningStatus = Boolean(heldGifts && round === "opening");
   return (
     <div className="data-list">
-      {players.map((player) => (
-        <article key={player.id || player.name} className={`player-row ${player.id === ownPlayerId ? "is-you" : ""}`}>
-          <Person player={player} />
-          <div className={player.giftPhotoUrl ? "player-row__holding player-row__holding--with-photo" : "player-row__holding"}>
-            <PhotoImage className="gift-thumbnail gift-thumbnail--small" src={player.giftPhotoUrl} />
-            {onGiftSelect && player.giftId
-              ? <button className="row-link" type="button" onClick={() => onGiftSelect(player)}>{player.giftName ?? "No gift yet"}</button>
-              : <strong>{player.giftName ?? "No gift yet"}</strong>}
-            <span>{player.status}</span>
-          </div>
-          {phase.toLowerCase().includes("round2") && (
-            <SwapTokens count={player.tokens ?? 0} />
-          )}
-          {phase.toLowerCase().includes("round3") && (
-            <PlayerDrawOdds player={player} drawRoster={drawRoster} showWeight={showDrawWeight} />
-          )}
-          {player.decidingNow && <span className="status-chip status-chip--active">Deciding now</span>}
-          {player.scheduledNow && <span className="status-chip">Current scheduled turn</span>}
-          {player.poolFavorite && (
-            <span className="favorite-badge">{player.tiedPoolFavorite ? "Tied pool favorite" : "Zonk pool favorite"}</span>
-          )}
-        </article>
-      ))}
+      {players.map((player) => {
+        const gift = player.giftId ? giftById.get(player.giftId) : undefined;
+        const showAvailability = Boolean(gift && (round === "round2" || round === "round3"));
+        const available = gift && giftIsAvailable(gift);
+        const shielded = gift && /shield/i.test(gift.state);
+        return (
+          <article key={player.id || player.name} className={`player-row ${player.id === ownPlayerId ? "is-you" : ""}`}>
+            <Person player={player} />
+            <div className={player.giftPhotoUrl ? "player-row__holding player-row__holding--with-photo" : "player-row__holding"}>
+              <PhotoImage className="gift-thumbnail gift-thumbnail--small" src={player.giftPhotoUrl} />
+              {onGiftSelect && player.giftId
+                ? <button className="row-link" type="button" onClick={() => onGiftSelect(player)}>{player.giftName ?? "No gift yet"}</button>
+                : <strong>{player.giftName ?? "No gift yet"}</strong>}
+              {showOpeningStatus && <span>{gift ? "Opened" : "Unopened"}</span>}
+              {showAvailability && (
+                <div className="player-row__gift-status">
+                  <span className={`status-chip status-chip--${available ? "available" : "unavailable"}`}>{available ? "Available" : "Unavailable"}</span>
+                  {shielded && <span className="gift-shield" role="img" aria-label="Shielded" title="Shielded until another player passes">🛡️</span>}
+                </div>
+              )}
+              {!showOpeningStatus && !showAvailability && <span>{player.status}</span>}
+            </div>
+            {round === "round2" && <SwapTokens count={player.tokens ?? 0} />}
+            {round === "round3" && <PlayerDrawOdds player={player} drawRoster={drawRoster} showWeight={showDrawWeight} />}
+            {player.decidingNow && <span className="status-chip status-chip--active">Deciding now</span>}
+            {player.scheduledNow && <span className="status-chip">Current scheduled turn</span>}
+            {player.poolFavorite && (
+              <span className="favorite-badge">{player.tiedPoolFavorite ? "Tied pool favorite" : "Zonk pool favorite"}</span>
+            )}
+          </article>
+        );
+      })}
       {!players.length && <p className="empty-copy">No players match this search.</p>}
     </div>
   );
 }
 
-export function QrJoin({ url, code }: { url: string; code?: string }) {
+export function QrJoin({ url, code, label = "Join the exchange" }: { url: string; code?: string; label?: string }) {
   const [dataUrl, setDataUrl] = useState("");
   useEffect(() => {
     let cancelled = false;
@@ -455,7 +478,7 @@ export function QrJoin({ url, code }: { url: string; code?: string }) {
     <div className="qr-join">
       <div className="qr-frame">{dataUrl ? <img src={dataUrl} alt={`QR code for ${url}`} /> : <Busy label="Making QR code…" />}</div>
       <div className="qr-copy">
-        <p className="eyebrow">Join the exchange</p>
+        <p className="eyebrow">{label}</p>
         {code && <strong className="join-code">{code}</strong>}
         <a href={url}>{url}</a>
       </div>
@@ -629,12 +652,26 @@ export function PhotoControl({
   );
 }
 
-export function SearchBox({ value, onChange, placeholder }: { value: string; onChange: (value: string) => void; placeholder: string }) {
+export function SearchBox({ value, onChange, placeholder, clearLabel }: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  clearLabel?: string;
+}) {
+  const input = useRef<HTMLInputElement>(null);
   return (
-    <label className="search-box">
-      <span className="sr-only">{placeholder}</span>
-      <input type="search" value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} />
-    </label>
+    <>
+      <label className="search-box">
+        <span className="sr-only">{placeholder}</span>
+        <input ref={input} type={clearLabel ? "text" : "search"} role={clearLabel ? "searchbox" : undefined} inputMode="search" value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} />
+      </label>
+      {clearLabel && value && (
+        <button className="button button--quiet remove-filter" type="button" onClick={() => {
+          onChange("");
+          input.current?.focus();
+        }}>{clearLabel}</button>
+      )}
+    </>
   );
 }
 

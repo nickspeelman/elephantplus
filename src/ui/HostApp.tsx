@@ -131,6 +131,136 @@ function GameChooser({ onGame }: { onGame: (value: unknown) => void }) {
   );
 }
 
+function HostNameEditor({ kind, entries, send }: {
+  kind: "player" | "gift";
+  entries: ReadonlyArray<{ id: string; name: string }>;
+  send: (type: string, payload: JsonRecord) => Promise<void>;
+}) {
+  const [id, setId] = useState("");
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const entry = entries.find((item) => item.id === id);
+  const canSave = Boolean(entry && name.trim() && name.trim() !== entry.name);
+  if (!entries.length) return null;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSave || busy) return;
+    setBusy(true);
+    setSaved(false);
+    try {
+      const nextName = name.trim();
+      await (kind === "player"
+        ? send("RENAME_PLAYER", { playerId: id, name: nextName })
+        : send("RENAME_GIFT", { giftId: id, name: nextName }));
+      setName(nextName);
+      setSaved(true);
+    } catch { /* The console displays the server error. */ } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details className="host-name-editor">
+      <summary>Rename a {kind}</summary>
+      <form className="stack-form" onSubmit={submit}>
+        <label>
+          <span>{kind === "player" ? "Player to rename" : "Gift to rename"}</span>
+          <select value={entry?.id ?? ""} disabled={busy} onChange={(event) => {
+            const nextId = event.target.value;
+            setId(nextId);
+            setName(entries.find((item) => item.id === nextId)?.name ?? "");
+            setSaved(false);
+          }}>
+            <option value="">Choose a {kind}</option>
+            {entries.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
+          </select>
+        </label>
+        <label>
+          <span>New {kind} name</span>
+          <input required maxLength={100} value={name} disabled={busy || !entry} onChange={(event) => {
+            setName(event.target.value);
+            setSaved(false);
+          }} />
+        </label>
+        <button className="button" type="submit" disabled={!canSave || busy}>{busy ? "Saving…" : "Save name"}</button>
+        {saved && <p className="empty-copy" role="status">Name saved.</p>}
+      </form>
+    </details>
+  );
+}
+
+function RemovePlayerControl({ snapshot, send }: {
+  snapshot: NormalizedSnapshot;
+  send: (type: string, payload: JsonRecord) => Promise<void>;
+}) {
+  const titleId = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [playerId, setPlayerId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const selected = snapshot.players.find((player) => player.id === playerId);
+  const wrappedToSetAside = snapshot.phase === "opening" && !selected?.giftId
+    ? snapshot.gifts.filter((gift) => gift.holderKind === "wrapped")
+      .sort((left, right) => right.name.localeCompare(left.name, undefined, { numeric: true }))[0]
+    : undefined;
+
+  function open() {
+    setPlayerId("");
+    setError("");
+    dialog.current?.showModal();
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selected || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await send("REMOVE_PLAYER", { playerId: selected.id });
+      dialog.current?.close();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not remove the player.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <button className="button button--quiet" type="button" onClick={open}>Remove player</button>
+      <dialog className="close-game-dialog" ref={dialog} aria-labelledby={titleId} onCancel={(event) => {
+        if (busy) event.preventDefault();
+      }}>
+        <h2 id={titleId}>Remove a player</h2>
+        <p>Their seat will close and they’ll leave the turn order.</p>
+        <form className="stack-form" onSubmit={submit}>
+          <label>
+            <span>Player to remove</span>
+            <select required value={selected?.id ?? ""} disabled={busy} onChange={(event) => {
+              setPlayerId(event.target.value);
+              setError("");
+            }}>
+              <option value="">Choose a player</option>
+              {snapshot.players.map((player) => <option key={player.id} value={player.id}>{player.name}</option>)}
+            </select>
+          </label>
+          {selected?.giftName && <p><strong>{selected.giftName}</strong> will move to the host and be available for Round 3 trades.</p>}
+          {selected && wrappedToSetAside && <p>Set aside <strong>{wrappedToSetAside.name}</strong> once the seat is removed.</p>}
+          {error && <Notice tone="error">{error}</Notice>}
+          <div className="close-game-dialog__actions">
+            <button className="button button--quiet" type="button" onClick={() => dialog.current?.close()} disabled={busy}>Cancel</button>
+            <button className="button button--primary" type="submit" disabled={!selected || busy}>
+              {busy ? "Removing…" : selected ? `Remove ${selected.name}` : "Remove selected player"}
+            </button>
+          </div>
+        </form>
+      </dialog>
+    </>
+  );
+}
+
 function HostLobby({
   snapshot,
   onCommand,
@@ -202,6 +332,7 @@ function HostLobby({
         actions={<button className="button button--primary" type="button" onClick={startOpening} disabled={starting || boxSetupBusy || boxSetupDirty || !snapshot.boxSetupAssigned || snapshot.players.length < 2}>Freeze roster & start Round 1</button>}
       >
         {!snapshot.boxSetupAssigned && <p className="empty-copy">Assign the Mystery Boxes before starting Round 1.</p>}
+        <HostNameEditor kind="player" entries={snapshot.players} send={onCommand} />
         <div className="roster-list">
           {snapshot.players.map((player) => (
             <div key={player.id} className="roster-list__row">
@@ -267,7 +398,10 @@ function HostActionPanel({ snapshot, send, exportGame }: {
   const [selected, setSelected] = useState<GiftView>();
   const [targetQuery, setTargetQuery] = useState("");
   const [openingGiftId, setOpeningGiftId] = useState("");
+  const [openingGiftName, setOpeningGiftName] = useState("");
   const [busy, setBusy] = useState(false);
+  const openingGiftSelect = useRef<HTMLSelectElement>(null);
+  const lastOpener = useRef<string | undefined>(undefined);
   const phase = snapshot.phase.toLowerCase();
   const pending = snapshot.pendingDefense;
   const decisionId = (pending && text(pick(pending, "defenderId", "playerId", "holderId"))) || snapshot.decisionPlayerId;
@@ -276,6 +410,7 @@ function HostActionPanel({ snapshot, send, exportGame }: {
   const allows = (type: string) => !snapshot.legalActions.length || snapshot.legalActions.includes(type);
   const resumeOnly = snapshot.legalActions.length === 1 && snapshot.legalActions[0] === "RESUME_GAME";
   const callOn = resumeOnly ? undefined : decision;
+  const openerId = phase === "opening" ? callOn?.id : undefined;
   const spokenName = callOn && `${callOn.name} (${callOn.pronouns}), `;
   const prompt = spokenName && snapshot.prompt.startsWith(spokenName)
     ? `${snapshot.prompt.charAt(spokenName.length).toUpperCase()}${snapshot.prompt.slice(spokenName.length + 1)}`
@@ -290,7 +425,13 @@ function HostActionPanel({ snapshot, send, exportGame }: {
     setSelected(undefined);
     setTargetQuery("");
   }, [snapshot.version, snapshot.decisionPlayerId]);
-  useEffect(() => setOpeningGiftId(""), [snapshot.version]);
+  useEffect(() => {
+    if (!openerId || busy || lastOpener.current === openerId) return;
+    lastOpener.current = openerId;
+    setOpeningGiftId("");
+    setOpeningGiftName("");
+    openingGiftSelect.current?.focus();
+  }, [openerId, busy]);
 
   async function act(type: string, payload?: JsonRecord) {
     setBusy(true);
@@ -327,26 +468,25 @@ function HostActionPanel({ snapshot, send, exportGame }: {
             <button className="button button--large" type="button" onClick={() => act("RESOLVE_DEFENSE", { choice: "allow" })} disabled={busy}>Allow swap</button>
           </div>
         ) : phase.includes("opening") ? (
-          <div className="opening-controls">
-            {allows("CALL_OPENING") && <button className="button button--primary button--large" type="button" onClick={() => act("CALL_OPENING")} disabled={busy}>Call next opener</button>}
-            {allows("CONFIRM_OPENING") && (
-              <>
-                <label>
-                  <span>Wrapped gift</span>
-                  <select value={openingGiftId} onChange={(event) => setOpeningGiftId(event.target.value)}>
-                    <option value="">Choose a wrapped gift</option>
-                    {openingAvailable.map((gift) => <option key={gift.id} value={gift.id}>{gift.name}</option>)}
-                  </select>
-                </label>
-                <ConfirmForm
-                  label="Revealed gift name"
-                  placeholder="e.g. Brass reading lamp"
-                  disabled={!openingGiftId || busy}
-                  onSubmit={(revealedName) => send("CONFIRM_OPENING", { giftId: openingGiftId, revealedName })}
-                />
-              </>
-            )}
-          </div>
+          <form className="opening-controls" onSubmit={(event) => {
+            event.preventDefault();
+            if (!busy && openingGiftId && openingGiftName.trim()) {
+              void act("CONFIRM_OPENING", { giftId: openingGiftId, revealedName: openingGiftName.trim() });
+            }
+          }}>
+            <label>
+              <span>Wrapped gift</span>
+              <select ref={openingGiftSelect} required value={openingGiftId} disabled={busy} onChange={(event) => setOpeningGiftId(event.target.value)}>
+                <option value="">Choose a wrapped gift</option>
+                {openingAvailable.map((gift) => <option key={gift.id} value={gift.id}>{gift.name}</option>)}
+              </select>
+            </label>
+            <label>
+              <span>Revealed gift name</span>
+              <input required value={openingGiftName} disabled={busy} placeholder="e.g. Brass reading lamp" onChange={(event) => setOpeningGiftName(event.target.value)} />
+            </label>
+            <button className="button button--primary button--large" disabled={busy || !openingGiftId || !openingGiftName.trim()} type="submit">{busy ? "Saving…" : "Save opening"}</button>
+          </form>
         ) : phase === "round3" && allows("DRAW_ROUND_3") ? (
           <button className="button button--primary button--large" type="button" onClick={() => act("DRAW_ROUND_3")} disabled={busy}>Draw next scheduled player</button>
         ) : phase === "round2" || phase === "round3" ? (
@@ -373,7 +513,7 @@ function HostActionPanel({ snapshot, send, exportGame }: {
         ) : phase.includes("reveal") || phase.includes("settlement") ? (
           <div className="decision-buttons">
             {!snapshot.revealed && <button className="button button--primary button--large" type="button" onClick={() => act("REVEAL_BOXES")} disabled={busy}>Reveal Red and Blue</button>}
-            {snapshot.revealed && allows("CHOOSE_HOST_PRIZE") && snapshot.gifts.filter((gift) => gift.holderSlotId).map((gift) => (
+            {snapshot.revealed && allows("CHOOSE_HOST_PRIZE") && snapshot.gifts.filter((gift) => gift.holderSlotId === "host-a" || gift.holderSlotId === "host-b").map((gift) => (
               <button className="button button--large" type="button" key={gift.holderSlotId} onClick={() => act("CHOOSE_HOST_PRIZE", { slotId: gift.holderSlotId })} disabled={busy}>
                 Award {gift.name}
               </button>
@@ -506,6 +646,7 @@ function HostGame({
           </div>
           <div className="host-tab-panel" role="tabpanel" id={`${tabId}-players-panel`} aria-labelledby={`${tabId}-players`} hidden={activeTab !== "players"}>
             <SearchBox value={playerQuery} onChange={setPlayerQuery} placeholder="Find a player" />
+            <HostNameEditor kind="player" entries={snapshot.players} send={send} />
             <div className="host-scroll host-scroll--reference">
               {playerResults.length ? (
                 <PlayerRows players={playerResults} drawRoster={snapshot.players} showDrawWeight phase={snapshot.phase} onGiftSelect={(player) => {
@@ -518,6 +659,7 @@ function HostGame({
           </div>
           <div className="host-tab-panel" role="tabpanel" id={`${tabId}-gifts-panel`} aria-labelledby={`${tabId}-gifts`} hidden={activeTab !== "gifts"}>
             <SearchBox value={giftQuery} onChange={setGiftQuery} placeholder="Find a gift or holder" />
+            <HostNameEditor kind="gift" entries={snapshot.gifts.filter((gift) => !gift.isBox && gift.holderKind !== "wrapped")} send={send} />
             <div className="host-scroll host-scroll--reference">
               {giftResults.length ? (
                 <GiftRows gifts={giftResults} onHolderSelect={(gift) => {
@@ -660,7 +802,7 @@ export default function HostApp() {
     });
     const root = asRecord(source);
     const publicEvents = asArray(pick(root, "publicEvents", "events"));
-    if (publicEvents.length) channelRef.current.postMessage({ type: "events", gameId, events: publicEvents });
+    if (publicEvents.length) channelRef.current.postMessage({ type: "events", gameId, version: snapshot?.version, events: publicEvents });
   }, [gameId, source, snapshot?.version, snapshot?.poolRevision, boardPhotoData]);
 
   useEffect(() => {
@@ -777,6 +919,10 @@ export default function HostApp() {
     url.searchParams.set("game", snapshot.id);
     return url.toString();
   })() : "";
+  const removalAvailable = snapshot && !snapshot.archived && !snapshot.legalActions.includes("RESUME_GAME") && (
+    ((snapshot.phase === "lobby" || snapshot.phase === "round3") && snapshot.players.length > 0)
+    || ((snapshot.phase === "opening" || snapshot.phase === "round2") && snapshot.players.length > 1)
+  );
 
   return (
     <div className="host-view">
@@ -786,6 +932,7 @@ export default function HostApp() {
         actions={(
           <>
             {snapshot && <button className="button button--quiet" type="button" onClick={() => window.open(boardUrl, "elephant-room-board")}>Open room board</button>}
+            {removalAvailable && <RemovePlayerControl key={snapshot.id} snapshot={snapshot} send={send} />}
             {snapshot && <CloseGameControl onConfirm={closeAndOpenNewGame} />}
             <button className="text-button" type="button" onClick={signOut}>Sign out</button>
           </>

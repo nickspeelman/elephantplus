@@ -1,7 +1,7 @@
 import type { GameState } from "../shared/domain";
 import { getStoredCommand } from "./db";
 import type { GameRow, PlayerRow } from "./types";
-import { HttpError } from "./types";
+import { HttpError, removedSeatError } from "./types";
 
 interface PickRow {
   slot_index: number;
@@ -114,7 +114,8 @@ export async function savePoolPick(
         `INSERT OR IGNORE INTO command_results
          (game_id, command_id, request_fingerprint, actor_role, actor_id, main_version,
           pool_revision, http_status, result_json, created_at)
-         VALUES (?, ?, ?, 'player', ?, ?, ?, 200, ?, ?)`,
+         SELECT ?, ?, ?, 'player', ?, ?, ?, 200, ?, ?
+          WHERE EXISTS (SELECT 1 FROM players WHERE game_id = ? AND id = ? AND status <> 'removed')`,
       )
       .bind(
         input.row.id,
@@ -125,6 +126,8 @@ export async function savePoolPick(
         input.row.pool_revision,
         JSON.stringify(body),
         input.now,
+        input.row.id,
+        input.player.id,
       )
       .run();
     return body;
@@ -135,7 +138,7 @@ export async function savePoolPick(
                     WHERE target.game_id = games.id AND target.id = ?
                       AND target.status = 'trading')`
     : "";
-  const updateBindings: unknown[] = [input.commandId, input.fingerprint, input.now, input.row.id];
+  const updateBindings: unknown[] = [input.commandId, input.fingerprint, input.now, input.row.id, input.player.id];
   if (input.targetPlayerId) updateBindings.push(input.targetPlayerId);
   updateBindings.push(input.commandId);
   const update = db
@@ -143,7 +146,9 @@ export async function savePoolPick(
       `UPDATE games SET pool_revision = pool_revision + 1,
               ledger_sequence = ledger_sequence + 1,
               last_command_id = ?, last_command_fingerprint = ?, updated_at = ?
-        WHERE id = ? AND archived_at IS NULL AND pool_open = 1 ${targetPredicate}
+        WHERE id = ? AND archived_at IS NULL AND pool_open = 1
+          AND EXISTS (SELECT 1 FROM players bettor WHERE bettor.game_id = games.id AND bettor.id = ? AND bettor.status <> 'removed')
+          ${targetPredicate}
           AND NOT EXISTS (SELECT 1 FROM command_results receipt
                            WHERE receipt.game_id = games.id AND receipt.command_id = ?)`,
     )
@@ -271,6 +276,9 @@ export async function savePoolPick(
         });
       }
       if (!latest?.pool_open) throw new HttpError(409, "The zonk pool is closed.", "pool_closed");
+      const bettor = await db.prepare("SELECT status FROM players WHERE game_id = ? AND id = ?")
+        .bind(input.row.id, input.player.id).first<{ status: string }>();
+      if (bettor?.status === "removed") throw removedSeatError();
       throw new HttpError(409, "The pool changed while you were saving. Refresh and try again.", "pool_conflict");
     }
   } catch (error) {

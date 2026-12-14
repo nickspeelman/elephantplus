@@ -13,7 +13,8 @@ These notes document choices made in the build and changes requested after the o
 - **Pool no-op:** saving the same target already present in a slot preserves its original timestamp and priority. Clearing or changing only that slot discards its priority.
 - **Survey:** the first accepted response is retained; a retry with the same command ID returns it. A later v1 edit is not supported.
 - **Export identity:** exports use stable seat and gift pseudonyms and omit display names, pronouns, credentials, session tokens, IP-derived throttle keys, and photo bytes.
-- **Operator errors:** committed play is append-only. Version 1.0 records an annotation that references an earlier event rather than rewriting history.
+- The host can correct a player name or a revealed ordinary gift name. The seat or gift keeps its original ID, and the event history records the correction.
+- An unpaused host can remove a seat up to the reveal. Its held gift joins the host’s inventory for Round 3 trades. If the seat has yet to open a gift after the roster freezes, the highest-numbered wrapped slot is set aside. During opening and Round 2 at least one player must remain. The original two host slots remain the Zonk pool prize choices.
 - **Host prizes:** the host records a short fallback when there is no winner. After a direct winner chooses a gift, the unchosen gift stays with the host for their discretion.
 
 “Locked players stay in the pool” means they may continue editing their own picks. Locked players cease to be valid targets, and picks naming them are cleared.

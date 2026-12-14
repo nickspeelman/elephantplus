@@ -1,6 +1,7 @@
 import { buildReplayProjection, buildSecretReplayProjection } from "../engine/state";
 import { deriveGameAnalytics } from "./analytics";
 import { getGameById, hydrateState } from "./db";
+import { replayPool } from "./replay";
 import { HttpError } from "./types";
 
 interface EventRow {
@@ -42,57 +43,20 @@ function scrubIdentity(value: unknown): unknown {
   return value;
 }
 
-interface ExportedEvent {
-  type: string;
-  affectedPlayerId: string | null;
-  data: unknown;
-}
-
-function replayPoolLedger(events: ExportedEvent[]): Record<string, Array<Record<string, unknown>>> {
-  const slots = new Map<string, Record<string, unknown>>();
-  for (const event of events) {
-    const data = event.data && typeof event.data === "object" ? event.data as Record<string, unknown> : {};
-    if (["POOL_PICK_CHANGED", "POOL_PICK_SET", "POOL_PICK_CLEARED"].includes(event.type)) {
-      const bettorId = typeof data.bettorId === "string" ? data.bettorId : event.affectedPlayerId;
-      const slotIndex = typeof data.slotIndex === "number"
-        ? data.slotIndex
-        : typeof data.slotId === "string"
-          ? Number(data.slotId.match(/(\d+)$/u)?.[1])
-          : Number.NaN;
-      if (!bettorId || !Number.isSafeInteger(slotIndex)) continue;
-      slots.set(`${bettorId}:${slotIndex}`, {
-        index: slotIndex,
-        bettorId,
-        targetPlayerId: typeof data.targetPlayerId === "string" ? data.targetPlayerId : undefined,
-        placedAt: typeof data.placedAt === "string" ? data.placedAt : undefined,
-        prioritySequence: typeof data.prioritySequence === "number" ? data.prioritySequence : undefined,
-      });
-      continue;
-    }
-    if (["POOL_PICK_INVALIDATED", "POOL_TARGET_INVALIDATED"].includes(event.type)) {
-      const targetPlayerId = typeof data.targetPlayerId === "string"
-        ? data.targetPlayerId
-        : event.affectedPlayerId;
-      const slotId = typeof data.slotId === "string" ? data.slotId : undefined;
-      for (const [key, slot] of slots) {
-        if ((slotId && key.endsWith(`:${Number(slotId.match(/(\d+)$/u)?.[1])}`))
-          || (targetPlayerId && slot.targetPlayerId === targetPlayerId)) {
-          slots.set(key, { ...slot, targetPlayerId: undefined, placedAt: undefined, prioritySequence: undefined });
-        }
-      }
-    }
-  }
-  const byPlayer: Record<string, Array<Record<string, unknown>>> = {};
-  for (const slot of slots.values()) (byPlayer[String(slot.bettorId)] ??= []).push(slot);
-  for (const playerSlots of Object.values(byPlayer)) playerSlots.sort((left, right) => Number(left.index) - Number(right.index));
-  return byPlayer;
-}
-
 function occupiedPoolRows(slotsByPlayer: Record<string, Array<Record<string, unknown>>>): string[] {
   return Object.entries(slotsByPlayer).flatMap(([bettorId, slots]) => slots
     .filter((slot) => typeof slot.targetPlayerId === "string")
     .map((slot) => `${bettorId}:${slot.index}:${slot.targetPlayerId}:${slot.prioritySequence ?? ""}`))
     .sort();
+}
+
+function aliasRemovedHostSlots(value: unknown, aliases: Map<string, string>): unknown {
+  if (typeof value === "string") return aliases.get(value) ?? value;
+  if (Array.isArray(value)) return value.map(item => aliasRemovedHostSlots(item, aliases));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [aliases.get(key) ?? key, aliasRemovedHostSlots(item, aliases)]));
+  }
+  return value;
 }
 
 export async function buildGameExport(db: D1Database, gameId: string): Promise<Record<string, unknown>> {
@@ -156,11 +120,16 @@ export async function buildGameExport(db: D1Database, gameId: string): Promise<R
     .bind(gameId)
     .all<{ player_id: string; survey_version: string; answers_json: string; submitted_at: string }>();
   const analytics = deriveGameAnalytics(events, state);
-  const playerLookup = state.playerOrder.map((playerId, index) => ({
-    playerId,
-    pseudonym: state.players[playerId]?.pseudonym ?? `P${String(index + 1).padStart(2, "0")}`,
+  const historicalSeats = Object.values(state.players);
+  const playerLookup = historicalSeats.map((player, index) => ({
+    playerId: player.id,
+    pseudonym: player.pseudonym,
     seatNumber: index + 1,
   }));
+  const hostSlotAliases = new Map(historicalSeats.filter(player => player.removedAt).map(player => [
+    `host-removed-${player.id}`,
+    `host-removed-${player.pseudonym}`,
+  ]));
   const giftLookup = Object.values(state.gifts).map((gift, index) => ({
     giftId: gift.id,
     pseudonym: `G${String(index + 1).padStart(2, "0")}`,
@@ -178,7 +147,7 @@ export async function buildGameExport(db: D1Database, gameId: string): Promise<R
   }
   const exportedGifts = pseudonymousState.gifts as Record<string, Record<string, unknown>>;
   for (const gift of Object.values(exportedGifts)) delete gift.photoRevision;
-  const replayedPoolSlots = replayPoolLedger(events);
+  const replayedPoolSlots = replayPool(events);
   const finalPoolSlots = Object.fromEntries(Object.entries(state.pool.slotsByPlayer).map(([playerId, slots]) => [
     playerId,
     slots.map((slot) => ({
@@ -231,5 +200,5 @@ export async function buildGameExport(db: D1Database, gameId: string): Promise<R
         .map((gift) => [gift.id, gift.round2])),
     },
   };
-  return output;
+  return hostSlotAliases.size ? aliasRemovedHostSlots(output, hostSlotAliases) as typeof output : output;
 }

@@ -87,12 +87,9 @@ export function hostControls(state: GameState): Record<string, unknown> {
   } else if (state.phase === "opening" && state.opening) {
     const playerId = state.opening.order[state.opening.cursor];
     decisionPlayerId = playerId;
-    if (state.opening.called) {
+    if (playerId) {
       prompt = `${namedPlayer(state, playerId)}, choose a wrapped gift. Record its name, then confirm.`;
       legalActions = ["CONFIRM_OPENING"];
-    } else if (playerId) {
-      prompt = `Call on ${namedPlayer(state, playerId)} to open a gift.`;
-      legalActions = ["CALL_OPENING"];
     } else {
       prompt = "All gifts are open. Start Round 2.";
       legalActions = ["START_ROUND_2"];
@@ -242,7 +239,8 @@ function augmentPublic(state: GameState, asOf: string, joinUrl?: string): Record
     const id = row.id as string;
     const gift = state.gifts[id];
     const holder = row.holder as Record<string, unknown>;
-    const stateLabel = row.locked
+    const heldByHostInRound2 = state.phase === "round2" && gift?.kind === "ordinary" && holder?.kind === "host";
+    const stateLabel = heldByHostInRound2 ? "Unavailable" : row.locked
       ? "Locked"
       : row.shielded
         ? "Shielded"
@@ -262,7 +260,7 @@ function augmentPublic(state: GameState, asOf: string, joinUrl?: string): Record
       defensiveLockOdds: preview?.defensiveOfferProbability ?? offer?.defenseOdds,
       defensiveOfferPending: offer ? true : undefined,
       takeLockOdds: preview?.takeLockProbabilityIfSwapGoesThrough ?? offer?.takeLockProbabilityIfSwapGoesThrough,
-      unavailableReason: preview ? preview.unavailableReason : unavailableReason(state, id, actorId),
+      unavailableReason: heldByHostInRound2 ? "Host gifts enter play in Round 3." : preview ? preview.unavailableReason : unavailableReason(state, id, actorId),
     };
   });
   const order = state.phase === "opening"

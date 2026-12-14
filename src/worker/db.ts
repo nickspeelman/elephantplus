@@ -165,13 +165,16 @@ function heldGift(state: GameState, playerId: string): string | null {
 }
 
 function playerStatus(player: PlayerState): string {
-  return player.status;
+  return player.removedAt ? "removed" : player.status;
 }
 
 function playerMirrorChanged(previous: GameState, next: GameState, playerId: string): boolean {
   const before = previous.players[playerId];
   const after = next.players[playerId];
   return !before
+    || before.displayName !== after?.displayName
+    || before.normalizedName !== after?.normalizedName
+    || before.removedAt !== after?.removedAt
     || before.status !== after?.status
     || before.tokens !== after?.tokens
     || before.poolSlotCount !== after?.poolSlotCount
@@ -188,7 +191,7 @@ function syncPlayerStatement(
   now: string,
 ): D1PreparedStatement {
   const player = state.players[playerId]!;
-  const seat = state.playerOrder.indexOf(playerId) + 1;
+  const seat = Object.keys(state.players).indexOf(playerId) + 1;
   return db
     .prepare(
       `INSERT INTO players
@@ -215,7 +218,7 @@ function syncPlayerStatement(
       gameId,
       seat,
       player.displayName,
-      player.normalizedName,
+      player.removedAt ? `\u0000removed:${player.id}` : player.normalizedName,
       player.pronouns,
       player.pseudonym,
       playerStatus(player),
@@ -341,10 +344,19 @@ export async function commitMainMutation(db: D1Database, options: CommitMainOpti
       ),
     ...allEvents.map((event, index) =>
       eventStatement(db, options.row, event, options.commandId, options.fingerprint, options.actor, eventCount, index)),
-    ...options.state.playerOrder.filter((playerId) =>
+    ...Object.keys(options.state.players).filter((playerId) =>
       playerMirrorChanged(options.previousState, options.state, playerId)).map((playerId) =>
       syncPlayerStatement(db, options.state, playerId, options.row.id, options.commandId, options.fingerprint, options.now)),
   ];
+  for (const player of Object.values(options.state.players)) {
+    if (!player.removedAt || options.previousState.players[player.id]?.removedAt) continue;
+    const currentCommand = "EXISTS (SELECT 1 FROM games WHERE id = ? AND last_command_id = ? AND last_command_fingerprint = ?)";
+    const bindings = [options.now, options.row.id, player.id, options.row.id, options.commandId, options.fingerprint];
+    statements.push(
+      db.prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE game_id = ? AND player_id = ? AND role = 'player' AND revoked_at IS NULL AND ${currentCommand}`).bind(...bindings),
+      db.prepare(`UPDATE recovery_tokens SET revoked_at = ? WHERE game_id = ? AND player_id = ? AND consumed_at IS NULL AND revoked_at IS NULL AND ${currentCommand}`).bind(...bindings),
+    );
+  }
   const nextSlots = new Map(Object.values(options.state.pool.slotsByPlayer).flat()
     .map((slot) => [slot.id, slot]));
   const invalidatedSlots = Object.values(options.previousState.pool.slotsByPlayer).flat()

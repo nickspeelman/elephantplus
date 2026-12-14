@@ -129,12 +129,16 @@ npm run build
 1. Sign in and create the lobby. Click **Open private box setup**, choose the Red or Blue box for the zonk, and click **Save box assignment**. The other box holds the good prize. Pack or label the physical boxes to match, then click **Hide box setup**. The assignment can be changed until you start Round 1.
 2. Open the room board and move it to the extended display.
 3. Join test seats from phone-sized windows; names and pronouns are required.
-4. Start Round 1, call each opener, choose a wrapped slot, and record its gift name.
+4. Start Round 1. Read the name under **Call on**, select the wrapped gift the player chose, and enter its revealed name. **Save opening** calls up the next name.
 5. When all gifts are opened, all three screens show **Round 2**. Click **Begin Round 2**, then record **Swap** or **Pass** through every chain.
 6. When Round 2 ends, click **Begin Round 3** on its divider to open the pool and start the draw clock. Use **Draw next**, **Take**, **Pass and lock**, **Pass and play**, **Lock**, and **Allow swap**. Player phones manage their own pool slots, photos, and feedback.
 7. Reveal the boxes, record the host-prize choice or fallback, finish, and download the host-only JSON export.
 
 The console always keeps scheduled player, current decision-maker, and next eligible draw separate. Reopening it reloads the stored prompt; committed rolls are never generated in the browser or rerolled on refresh.
+
+The room board shows the full order in Rounds 1 and 2, including token balances and the current shield in Round 2. In Round 3 it shows the players awaiting a draw and their weights. Committed lock rolls, offers, and successful takes get short animations next to the current player.
+
+Use **Rename a player** in the lobby or the host’s Players tab, and **Rename a gift** in the Gifts tab after that gift is opened. Use **Remove player** in the host toolbar if someone leaves. Their held gift moves to the host for Round 3 trades. The Zonk pool winner chooses from the original two host slots.
 
 Use **Close and open new game** and type `New Game` to start another lobby. The host can export the closed game’s history from the new lobby. The room board follows the new lobby, and guests use its new join code.
 

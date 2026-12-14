@@ -115,6 +115,7 @@ interface EventReplayWork {
   boxGiftIds: Partial<Record<BoxColor, GiftId>>;
   boxContents?: Record<BoxColor, BoxContent>;
   holders: Record<GiftId, Holder>;
+  wrappedNumbers: Record<GiftId, number>;
   tokens: Record<PlayerId, number>;
   shieldGiftId?: GiftId;
   round2Counts: Record<GiftId, { taken: number; opportunities: number }>;
@@ -254,10 +255,15 @@ function applyPoolEvent(work: EventReplayWork, event: EventDraft): boolean {
     delete slot.prioritySequence;
     slot.updatedAt = event.at;
     slot.editSequence = data.editSequence as number;
-    const invalidation = `${event.commandId}:${String(data.targetPlayerId)}`;
+    const invalidation = data.reason === "target-locked"
+      ? `${event.commandId}:${String(data.targetPlayerId)}`
+      : `${event.commandId}:player-removed`;
     if (!work.invalidationCommands.has(invalidation)) {
       work.invalidationCommands.add(invalidation);
       work.poolRevision += 1;
+    }
+    if (data.poolRevision !== undefined) {
+      replayAssert(data.poolRevision === work.poolRevision, "A pool invalidation did not match the reconstructed revision.", event);
     }
     return true;
   }
@@ -331,12 +337,66 @@ function applyReplayEvent(
       work.tokens[playerId] = 0;
       return;
     }
+    case "PLAYER_RENAMED": {
+      const playerId = data.playerId as PlayerId;
+      replayAssert(work.playerOrder.includes(playerId), "A player name correction targeted an unknown seat.", event, { playerId });
+      return;
+    }
+    case "PLAYER_REMOVED": {
+      const playerId = data.playerId as PlayerId;
+      replayAssert(work.playerOrder.includes(playerId) && work.phase !== "reveal" && work.phase !== "finished", "A player removal was outside active play or referenced an absent seat.", event, { playerId });
+      const giftId = Object.entries(work.holders).find(([, holder]) => holder.kind === "player" && holder.playerId === playerId)?.[0];
+      replayAssert(giftId === data.giftId, "The removed seat did not hold the gift moved to the host.", event, { playerId, giftId });
+      const retiredGiftId = data.retiredWrappedGiftId as GiftId | undefined;
+      if (giftId) {
+        const slotId = data.hostSlotId as HostSlotId;
+        replayAssert(typeof slotId === "string" && slotId.startsWith("host-removed-") && !retiredGiftId
+          && !Object.values(work.holders).some(holder => holder.kind === "host" && holder.slotId === slotId), "The removed gift did not receive a new trade-only host slot.", event, { giftId, slotId });
+        work.holders[giftId] = { kind: "host", slotId };
+        const lock = work.lockState[giftId];
+        if (lock?.locked) {
+          const baseAfter = Math.min(lock.base, 100);
+          replayAssert(sameValue(data.releasedLock, { cause: lock.cause, lockedAt: lock.lockedAt, baseBefore: lock.base, baseAfter }), "A host return did not reconcile against the prior lock.", event, { giftId });
+          lock.base = baseAfter;
+          lock.locked = false;
+          delete lock.lockedAt;
+          delete lock.cause;
+        } else {
+          replayAssert(data.releasedLock === undefined, "A host return released a nonexistent lock.", event, { giftId });
+        }
+        delete work.currentOdds[giftId];
+      } else if (work.phase === "opening") {
+        const lastWrappedNumber = Math.max(...Object.keys(work.holders)
+          .filter(id => work.holders[id]?.kind === "wrapped")
+          .map(id => work.wrappedNumbers[id]!));
+        replayAssert(retiredGiftId && work.holders[retiredGiftId]?.kind === "wrapped"
+          && work.wrappedNumbers[retiredGiftId] === lastWrappedNumber
+          && data.retiredWrappedNumber === lastWrappedNumber && data.hostSlotId === undefined, "An unopened player removal did not set aside the last numbered wrapped gift.", event, { retiredGiftId });
+        delete work.holders[retiredGiftId];
+        delete work.wrappedNumbers[retiredGiftId];
+        delete work.round2Counts[retiredGiftId];
+        delete work.lockState[retiredGiftId];
+      } else {
+        replayAssert(work.phase === "lobby" && !retiredGiftId && data.hostSlotId === undefined, "A seat was removed after opening without its gift.", event, { playerId });
+      }
+      work.playerOrder = work.playerOrder.filter(id => id !== playerId);
+      work.pending = work.pending.filter(id => id !== playerId);
+      work.lockedPlayers.delete(playerId);
+      delete work.tokens[playerId];
+      return;
+    }
+    case "GIFT_RENAMED": {
+      const giftId = data.giftId as GiftId;
+      replayAssert(work.round2Counts[giftId] && work.holders[giftId]?.kind !== "wrapped", "A gift name correction targeted a gift that had not been opened.", event, { giftId });
+      return;
+    }
     case "WRAPPED_GIFTS_CREATED": {
-      const gifts = data.gifts as Array<{ giftId: GiftId }>;
+      const gifts = data.gifts as Array<{ giftId: GiftId; wrappedNumber: number }>;
       replayAssert(Array.isArray(gifts), "The wrapped-gift creation event is malformed.", event);
       for (const item of gifts) {
         replayAssert(!work.holders[item.giftId], "A wrapped gift ID was reused.", event, { giftId: item.giftId });
         work.holders[item.giftId] = { kind: "wrapped" };
+        work.wrappedNumbers[item.giftId] = item.wrappedNumber;
         work.round2Counts[item.giftId] = { taken: 0, opportunities: 0 };
         work.lockState[item.giftId] = undefined;
       }
@@ -574,7 +634,8 @@ function applyReplayEvent(
     case "PRIZE_DISPOSITION_RECORDED":
       replayAssert(work.settlement?.revealed, "Prize disposition preceded the public reveal.", event);
       if (data.kind === "direct-winner-choice") {
-        work.settlement.chosenHostSlotId = data.slotId as HostSlotId;
+        replayAssert(data.slotId === "host-a" || data.slotId === "host-b", "The prize came from a trade-only host slot.", event);
+        work.settlement.chosenHostSlotId = data.slotId;
         work.settlement.prizeGiftId = data.giftId as GiftId;
       } else {
         work.settlement.fallbackDisposition = data.disposition as string;
@@ -595,6 +656,7 @@ function applyReplayEvent(
     case "OPENING_CALLED":
     case "OPENING_CONFIRMED":
     case "DECISION_OFFERED":
+    case "DECISION_CANCELED":
     case "ROUND_2_TURN_STARTED":
     case "ROUND_2_TURN_ENDED":
     case "ROUND_2_COMPLETED":
@@ -645,6 +707,7 @@ export function replayEventsWithSecrets(events: EventDraft[]): ReplayWithSecrets
     lockedPlayers: new Set(),
     boxGiftIds: {},
     holders: {},
+    wrappedNumbers: {},
     tokens: {},
     round2Counts: {},
     lockState: {},
@@ -718,9 +781,14 @@ export function assertGameInvariants(state: GameState): void {
   }
 
   const playerGiftCounts = new Map<PlayerId, number>();
+  const hostSlots = new Set<HostSlotId>();
   for (const holder of Object.values(state.holderByGift)) {
     if (holder.kind === "player") {
+      invariant(state.players[holder.playerId] && !state.players[holder.playerId]!.removedAt, "INVARIANT_REMOVED_HOLDING", "Only active seats can hold gifts.");
       playerGiftCounts.set(holder.playerId, (playerGiftCounts.get(holder.playerId) ?? 0) + 1);
+    } else if (holder.kind === "host") {
+      invariant(!hostSlots.has(holder.slotId), "INVARIANT_HOST_SLOTS", "A host slot cannot hold multiple gifts.");
+      hostSlots.add(holder.slotId);
     }
   }
   for (const playerId of state.playerOrder) {
@@ -731,6 +799,7 @@ export function assertGameInvariants(state: GameState): void {
       invariant(count <= 1, "INVARIANT_PLAYER_GIFT", "A player cannot hold more than one gift.");
     }
     const player = state.players[playerId]!;
+    invariant(!player.removedAt, "INVARIANT_REMOVED_SEAT", "Removed seats cannot be in the active roster.");
     invariant(player.tokens >= 0, "INVARIANT_TOKENS", "Tokens cannot be negative.");
     if (player.status === "locked") {
       const held = giftOfPlayer(state, playerId);
@@ -776,10 +845,12 @@ export function assertGameInvariants(state: GameState): void {
 
   for (const [bettorId, slots] of Object.entries(state.pool.slotsByPlayer)) {
     const occupied = slots.map(slot => slot.targetPlayerId).filter((id): id is string => Boolean(id));
+    invariant(!occupied.length || !state.players[bettorId]?.removedAt, "INVARIANT_REMOVED_BALLOT", "A removed bettor cannot retain a live pick.");
     invariant(new Set(occupied).size === occupied.length, "INVARIANT_POOL_UNIQUE", "A bettor cannot name the same target twice.");
     for (const target of occupied) {
       invariant(target !== bettorId, "INVARIANT_POOL_SELF", "A pool pick cannot target its bettor.");
-      invariant(state.players[target]?.status === "trading", "INVARIANT_POOL_TARGET", "A current pool target must still be trading.");
+      const targetPlayer = state.players[target];
+      invariant(targetPlayer?.status === "trading" && !targetPlayer.removedAt, "INVARIANT_POOL_TARGET", "A current pool target must still be trading.");
     }
   }
 }

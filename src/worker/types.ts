@@ -98,3 +98,7 @@ export class HttpError extends Error {
     super(message);
   }
 }
+
+export function removedSeatError(): HttpError {
+  return new HttpError(410, "The host removed your seat from this game.", "player_removed");
+}

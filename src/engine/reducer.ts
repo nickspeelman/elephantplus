@@ -10,9 +10,11 @@ import type {
   Holder,
   HostSlotId,
   JoinPlayerInput,
+  OpeningState,
   OrdinaryGiftState,
   PlayerId,
   PoolCommand,
+  PrizeHostSlotId,
   Principal,
   Round3Turn,
   TargetPreview,
@@ -177,15 +179,40 @@ function setBoxAssignment(work: Work, zonkColor: BoxColor): void {
   });
 }
 
+function renamePlayer(work: Work, playerId: PlayerId, name: string): void {
+  const player = work.state.players[playerId];
+  invariant(player && !player.removedAt, "PLAYER_NOT_FOUND", "Choose a player in this game.");
+  const displayName = name.trim();
+  invariant(displayName.length > 0 && displayName.length <= 100 && !displayName.includes("\u0000"), "INVALID_PLAYER_NAME", "Enter a player name between 1 and 100 characters.");
+  const normalizedName = normalizePlayerName(displayName);
+  invariant(
+    !Object.values(work.state.players).some(candidate => !candidate.removedAt && candidate.id !== playerId && candidate.normalizedName === normalizedName),
+    "DUPLICATE_NAME",
+    "That display name is already in this game.",
+  );
+  player.displayName = displayName;
+  player.normalizedName = normalizedName;
+  emit(work, "PLAYER_RENAMED", { playerId }, { visibility: "host", affectedPlayerIds: [playerId] });
+}
+
+function renameGift(work: Work, giftId: GiftId, name: string): void {
+  const gift = work.state.gifts[giftId];
+  invariant(gift?.kind === "ordinary" && gift.revealedAt, "GIFT_NOT_OPENED", "Choose an opened gift to rename.");
+  const giftName = name.trim();
+  invariant(giftName.length > 0 && giftName.length <= 100, "INVALID_GIFT_NAME", "Enter a gift name between 1 and 100 characters.");
+  gift.name = giftName;
+  emit(work, "GIFT_RENAMED", { giftId }, { visibility: "host", affectedGiftIds: [giftId] });
+}
+
 export function joinPlayer(state: GameState, input: JoinPlayerInput, context: EngineContext): EngineResult {
   invariant(state.phase === "lobby" && !state.rosterFrozen, "ROSTER_FROZEN", "This game's roster is frozen.");
   const displayName = input.displayName.trim();
   const pronouns = input.pronouns.trim();
-  invariant(displayName.length > 0, "NAME_REQUIRED", "A display name is required.");
+  invariant(displayName.length > 0 && !displayName.includes("\0"), "NAME_REQUIRED", "A valid display name is required.");
   invariant(pronouns.length > 0, "PRONOUNS_REQUIRED", "Pronouns are required.");
   const normalizedName = normalizePlayerName(displayName);
   invariant(
-    !Object.values(state.players).some(player => player.normalizedName === normalizedName),
+    !Object.values(state.players).some(player => !player.removedAt && player.normalizedName === normalizedName),
     "DUPLICATE_NAME",
     "That display name is already in this game.",
   );
@@ -194,7 +221,7 @@ export function joinPlayer(state: GameState, input: JoinPlayerInput, context: En
   const id = context.ids.next("player");
   next.players[id] = {
     id,
-    pseudonym: `seat-${next.playerOrder.length + 1}`,
+    pseudonym: `seat-${Object.keys(next.players).length + 1}`,
     displayName,
     normalizedName,
     pronouns,
@@ -245,33 +272,36 @@ function startOpening(work: Work): void {
   emit(work, "WRAPPED_GIFTS_CREATED", { gifts: wrappedGifts }, { visibility: "secret", affectedGiftIds: wrappedGifts.map(gift => gift.giftId) });
   emit(work, "OPENING_ORDER_DRAWN", { order: order.values, samples: order.samples });
   emit(work, "PHASE_CHANGED", { from: "lobby", to: "opening" });
+  callOpening(work);
 }
 
-function callOpening(work: Work): void {
+function callOpening(work: Work): NonNullable<OpeningState["called"]> {
   invariant(work.state.phase === "opening" && work.state.opening, "WRONG_PHASE", "Opening is not active.");
   const opening = work.state.opening;
   invariant(!opening.called, "OPENING_ALREADY_CALLED", "The current opener has already been called.");
   const playerId = opening.order[opening.cursor];
   invariant(playerId, "OPENING_COMPLETE", "Every player has already opened a gift.");
   const decisionId = work.context.ids.next("opening-decision");
-  opening.called = { playerId, decisionId, calledAt: work.now };
+  const called = { playerId, decisionId, calledAt: work.now };
+  opening.called = called;
   emit(work, "OPENING_CALLED", { playerId, orderIndex: opening.cursor }, {
     decidingPlayerId: playerId,
     affectedPlayerIds: [playerId],
     decisionId,
   });
+  return called;
 }
 
 function confirmOpening(work: Work, giftId: GiftId, revealedNameValue: string): void {
   invariant(work.state.phase === "opening" && work.state.opening, "WRONG_PHASE", "Opening is not active.");
   const opening = work.state.opening;
-  invariant(opening.called, "OPENING_NOT_CALLED", "Call the next opener before confirming a gift.");
   const gift = work.state.gifts[giftId];
   invariant(gift?.kind === "ordinary", "INVALID_GIFT", "Choose an ordinary wrapped gift.");
   invariant(work.state.holderByGift[giftId]?.kind === "wrapped", "GIFT_NOT_WRAPPED", "That gift has already been opened.");
   const revealedName = revealedNameValue.trim();
   invariant(revealedName.length > 0, "GIFT_NAME_REQUIRED", "Record the revealed gift name.");
-  const playerId = opening.called.playerId;
+  const called = opening.called ?? callOpening(work);
+  const playerId = called.playerId;
   gift.name = revealedName;
   gift.revealedAt = work.now;
   gift.openedBy = playerId;
@@ -279,20 +309,21 @@ function confirmOpening(work: Work, giftId: GiftId, revealedNameValue: string): 
   emit(work, "GIFT_REVEALED", { giftId, revealedName, openerId: playerId }, {
     affectedPlayerIds: [playerId],
     affectedGiftIds: [giftId],
-    decisionId: opening.called.decisionId,
+    decisionId: called.decisionId,
   });
   emit(work, "OPENING_CONFIRMED", {
     playerId,
     giftId,
-    calledAt: opening.called.calledAt,
+    calledAt: called.calledAt,
     confirmedAt: work.now,
   }, {
     affectedPlayerIds: [playerId],
     affectedGiftIds: [giftId],
-    decisionId: opening.called.decisionId,
+    decisionId: called.decisionId,
   });
   opening.cursor += 1;
   delete opening.called;
+  if (opening.cursor < opening.order.length) callOpening(work);
 }
 
 function round2LegalGifts(state: GameState, actorId: PlayerId): GiftId[] {
@@ -366,7 +397,7 @@ function beginRound2ScheduledTurn(work: Work): void {
   offerRound2Decision(work);
 }
 
-function endRound2Turn(work: Work): void {
+function endRound2Turn(work: Work, advanceCursor = true): void {
   const round2 = work.state.round2!;
   const completed = round2.turn?.scheduledPlayerId;
   const chainId = round2.turn?.chainId;
@@ -375,7 +406,7 @@ function endRound2Turn(work: Work): void {
     chainId,
   });
   delete round2.turn;
-  round2.cursor += 1;
+  if (advanceCursor) round2.cursor += 1;
   beginRound2ScheduledTurn(work);
 }
 
@@ -387,7 +418,8 @@ function startRound2(work: Work): void {
     "Every player must open exactly one gift first.",
   );
   const order = shuffled(work.state.playerOrder, work.context, "round2-order");
-  for (const player of Object.values(work.state.players)) {
+  for (const playerId of work.state.playerOrder) {
+    const player = work.state.players[playerId]!;
     player.tokens = 1;
     player.status = "trading";
   }
@@ -598,9 +630,10 @@ function round3LegalTargets(state: GameState, turn: Round3Turn): TargetPreview[]
     });
   }
   if (actorGift.kind !== "box") {
-    for (const slotId of ["host-a", "host-b"] as const) {
-      const giftId = giftInHostSlot(state, slotId);
-      if (!giftId) continue;
+    const hostGifts = Object.entries(state.holderByGift)
+      .filter((entry): entry is [GiftId, Extract<Holder, { kind: "host" }>] => entry[1].kind === "host")
+      .sort(([, left], [, right]) => left.slotId.localeCompare(right.slotId));
+    for (const [giftId, { slotId }] of hostGifts) {
       const gift = state.gifts[giftId]!;
       if (gift.kind === "box" && boxAlreadyTaken(turn, actorId, gift.color)) continue;
       targets.push({
@@ -702,30 +735,30 @@ function rememberBox(state: GameState, playerId: PlayerId, giftId: GiftId): void
   if (!player.knownBoxes.includes(gift.color)) player.knownBoxes.push(gift.color);
 }
 
-function invalidatePicksForLockedTarget(work: Work, playerId: PlayerId): void {
+function invalidatePoolPicks(work: Work, playerId: PlayerId, removed = false): void {
   if (work.state.pool.status !== "open") return;
-  let changed = false;
+  const poolRevision = work.state.pool.revision + 1;
   for (const slots of Object.values(work.state.pool.slotsByPlayer)) {
     for (const slot of slots) {
-      if (slot.targetPlayerId !== playerId) continue;
       const prior = slot.targetPlayerId;
+      if (!prior || (prior !== playerId && (!removed || slot.bettorId !== playerId))) continue;
       const sequence = work.state.pool.nextSequence++;
       delete slot.targetPlayerId;
       delete slot.placedAt;
       delete slot.prioritySequence;
       slot.updatedAt = work.now;
       slot.editSequence = sequence;
-      changed = true;
+      work.state.pool.revision = poolRevision;
       emit(work, "POOL_PICK_INVALIDATED", {
         slotId: slot.id,
         bettorId: slot.bettorId,
         targetPlayerId: prior,
         editSequence: sequence,
-        reason: "target-locked",
-      }, { visibility: "player-private", privatePlayerId: slot.bettorId, affectedPlayerIds: [slot.bettorId, playerId] });
+        poolRevision,
+        reason: removed ? prior === playerId ? "target-removed" : "bettor-removed" : "target-locked",
+      }, { visibility: "player-private", privatePlayerId: slot.bettorId, affectedPlayerIds: [slot.bettorId, prior] });
     }
   }
-  if (changed) work.state.pool.revision += 1;
 }
 
 function lockPlayer(
@@ -748,7 +781,7 @@ function lockPlayer(
     affectedPlayerIds: [playerId],
     affectedGiftIds: [giftId],
   });
-  invalidatePicksForLockedTarget(work, playerId);
+  invalidatePoolPicks(work, playerId);
 }
 
 function applyCarryover(work: Work, turn: Round3Turn): void {
@@ -1080,6 +1113,132 @@ function passRound3(work: Work, lock: boolean): void {
   endRound3Turn(work, exchangeShouldClose(work.state));
 }
 
+function cancelDecision(work: Work, playerId: PlayerId, actorId: PlayerId, decisionId: string, offeredAt: string): void {
+  emit(work, "DECISION_CANCELED", { actorId, playerId, offeredAt, canceledAt: work.now, reason: "player-removed" }, {
+    decidingPlayerId: actorId,
+    decisionId,
+    affectedPlayerIds: [...new Set([actorId, playerId])],
+  });
+}
+
+function removeOpeningPlayer(work: Work, playerId: PlayerId): void {
+  const opening = work.state.opening!;
+  const index = opening.order.indexOf(playerId);
+  invariant(index >= 0, "OPENING_PLAYER_MISSING", "The removed player must be in the opening order.");
+  opening.order.splice(index, 1);
+  if (index < opening.cursor) opening.cursor -= 1;
+  if (opening.called?.playerId === playerId) {
+    cancelDecision(work, playerId, playerId, opening.called.decisionId, opening.called.calledAt);
+    delete opening.called;
+  }
+  if (!opening.called && opening.cursor < opening.order.length) callOpening(work);
+}
+
+function removeRound2Player(work: Work, playerId: PlayerId, giftId?: GiftId): void {
+  const round2 = work.state.round2!;
+  const index = round2.order.indexOf(playerId);
+  if (index >= 0) {
+    round2.order.splice(index, 1);
+    if (index < round2.cursor) round2.cursor -= 1;
+  }
+  if (giftId && round2.shieldGiftId === giftId) {
+    delete round2.shieldGiftId;
+    emit(work, "SHIELD_CLEARED", { giftId }, { affectedGiftIds: [giftId] });
+  }
+  const turn = round2.turn;
+  if (!turn) return;
+  const { actorId, decision, scheduledPlayerId } = turn;
+  if (actorId === playerId || scheduledPlayerId === playerId) {
+    cancelDecision(work, playerId, actorId, decision.id, decision.offeredAt);
+    endRound2Turn(work, scheduledPlayerId !== playerId);
+  } else if (giftId && decision.legalGiftIds.includes(giftId)) {
+    cancelDecision(work, playerId, actorId, decision.id, decision.offeredAt);
+    offerRound2Decision(work);
+  }
+}
+
+function removeRound3Player(work: Work, playerId: PlayerId, giftId?: GiftId): void {
+  const round3 = work.state.round3!;
+  round3.pending = round3.pending.filter(id => id !== playerId);
+  invalidatePoolPicks(work, playerId, true);
+  const turn = round3.turn;
+  if (!turn) {
+    if (exchangeShouldClose(work.state)) closeExchange(work);
+    else if (!round3.pending.length) applyCycleIncrease(work);
+    return;
+  }
+
+  const decision = turn.pendingDefense ?? turn.decision!;
+  const deciderId = turn.pendingDefense?.defenderId ?? turn.actorId;
+  if (giftId) delete turn.currentOdds[giftId];
+  if (turn.scheduledPlayerId === playerId || turn.actorId === playerId || exchangeShouldClose(work.state)) {
+    cancelDecision(work, playerId, deciderId, decision.id, decision.offeredAt);
+    endRound3Turn(work);
+  } else if (turn.pendingDefense?.defenderId === playerId) {
+    cancelDecision(work, playerId, deciderId, decision.id, decision.offeredAt);
+    offerRound3Decision(work);
+  } else if (turn.decision && giftId) {
+    const actorGiftId = giftOfPlayer(work.state, turn.actorId);
+    const actorCanTradeWithHost = actorGiftId && work.state.gifts[actorGiftId]?.kind !== "box";
+    if (actorCanTradeWithHost || turn.decision.legalTargets.some(({ target }) => target.giftId === giftId)) {
+      cancelDecision(work, playerId, deciderId, decision.id, decision.offeredAt);
+      offerRound3Decision(work);
+    }
+  }
+}
+
+function removePlayer(work: Work, playerId: PlayerId): void {
+  const { state } = work;
+  invariant(state.phase !== "reveal" && state.phase !== "finished", "PLAYER_REMOVAL_CLOSED", "Players can be removed until the exchange closes.");
+  const player = state.players[playerId];
+  invariant(player && !player.removedAt, "PLAYER_NOT_FOUND", "Choose a player in this game.");
+  invariant(state.phase === "lobby" || state.phase === "round3" || state.playerOrder.length > 1, "LAST_PLAYER", "Keep at least one player until Round 3 begins.");
+
+  player.removedAt = work.now;
+  state.playerOrder = state.playerOrder.filter(id => id !== playerId);
+  const giftId = giftOfPlayer(state, playerId);
+  let hostSlotId: HostSlotId | undefined;
+  let retiredWrapped: OrdinaryGiftState | undefined;
+  let releasedLock: { cause?: string; lockedAt?: string; baseBefore: number; baseAfter: number } | undefined;
+  if (giftId) {
+    hostSlotId = `host-removed-${playerId}`;
+    state.holderByGift[giftId] = { kind: "host", slotId: hostSlotId };
+    const gift = state.gifts[giftId];
+    if (gift?.kind === "ordinary" && gift.lock?.locked) {
+      releasedLock = {
+        cause: gift.lock.cause,
+        lockedAt: gift.lock.lockedAt,
+        baseBefore: gift.lock.base,
+        baseAfter: Math.min(gift.lock.base, 100),
+      };
+      gift.lock.base = releasedLock.baseAfter;
+      gift.lock.locked = false;
+      delete gift.lock.lockedAt;
+      delete gift.lock.cause;
+    }
+  } else if (state.phase === "opening") {
+    retiredWrapped = Object.values(state.gifts)
+      .filter((gift): gift is OrdinaryGiftState => gift.kind === "ordinary" && state.holderByGift[gift.id]?.kind === "wrapped")
+      .sort((left, right) => right.wrappedNumber - left.wrappedNumber)[0];
+    invariant(retiredWrapped, "WRAPPED_GIFT_MISSING", "An unopened player needs a wrapped gift to set aside.");
+    delete state.gifts[retiredWrapped.id];
+    delete state.holderByGift[retiredWrapped.id];
+  }
+  const affectedGiftId = giftId ?? retiredWrapped?.id;
+  emit(work, "PLAYER_REMOVED", {
+    playerId,
+    giftId,
+    hostSlotId,
+    releasedLock,
+    retiredWrappedGiftId: retiredWrapped?.id,
+    retiredWrappedNumber: retiredWrapped?.wrappedNumber,
+  }, { affectedPlayerIds: [playerId], affectedGiftIds: affectedGiftId ? [affectedGiftId] : undefined });
+
+  if (state.phase === "opening") removeOpeningPlayer(work, playerId);
+  if (state.phase === "round2") removeRound2Player(work, playerId, giftId);
+  if (state.phase === "round3") removeRound3Player(work, playerId, giftId);
+}
+
 function pauseGame(work: Work): void {
   invariant(!work.state.pausedAt, "ALREADY_PAUSED", "The game is already paused.");
   invariant(!["lobby", "finished"].includes(work.state.phase), "WRONG_PHASE", "This phase cannot be paused.");
@@ -1146,8 +1305,9 @@ function revealBoxes(work: Work): void {
   }, { affectedPlayerIds: poolWinnerId ? [poolWinnerId] : undefined });
 }
 
-function chooseHostPrize(work: Work, slotId: HostSlotId): void {
+function chooseHostPrize(work: Work, slotId: PrizeHostSlotId): void {
   invariant(work.state.phase === "reveal" && work.state.settlement?.revealed, "WRONG_PHASE", "Reveal the boxes before recording the prize.");
+  invariant(slotId === "host-a" || slotId === "host-b", "INVALID_PRIZE_SLOT", "Choose one of the two original host prize slots.");
   const winnerId = work.state.settlement.poolWinnerId;
   invariant(winnerId, "NO_POOL_WINNER", "There is no direct pool winner for this game.");
   const giftId = giftInHostSlot(work.state, slotId);
@@ -1188,9 +1348,14 @@ export function applyGameCommand(state: GameState, command: GameCommand, context
     now: context.clock.now(),
     context,
   };
-  if (command.type !== "RESUME_GAME" && command.type !== "PAUSE_GAME" && next.pausedAt) requireHostPlayable(work);
+  if (next.pausedAt && !["RESUME_GAME", "PAUSE_GAME", "RENAME_PLAYER", "RENAME_GIFT"].includes(command.type)) {
+    requireHostPlayable(work);
+  }
   switch (command.type) {
     case "SET_BOX_ASSIGNMENT": setBoxAssignment(work, command.zonkColor); break;
+    case "RENAME_PLAYER": renamePlayer(work, command.playerId, command.name); break;
+    case "RENAME_GIFT": renameGift(work, command.giftId, command.name); break;
+    case "REMOVE_PLAYER": removePlayer(work, command.playerId); break;
     case "START_OPENING": startOpening(work); break;
     case "CALL_OPENING": callOpening(work); break;
     case "CONFIRM_OPENING": confirmOpening(work, command.giftId, command.revealedName); break;
@@ -1235,7 +1400,7 @@ export function applyPoolCommand(state: GameState, command: PoolCommand, context
     context,
   };
   const player = next.players[command.playerId];
-  invariant(player, "PLAYER_NOT_FOUND", "The signed-in player is not in this game.");
+  invariant(player && !player.removedAt, "PLAYER_NOT_FOUND", "The signed-in player is not in this game.");
   const slots = next.pool.slotsByPlayer[command.playerId] ?? [];
   const slot = slots.find(candidate => candidate.id === command.slotId);
   invariant(slot, "POOL_SLOT_NOT_FOUND", "That pool slot does not belong to this player.");
@@ -1252,7 +1417,8 @@ export function applyPoolCommand(state: GameState, command: PoolCommand, context
   }
   if (newTarget) {
     invariant(newTarget !== command.playerId, "POOL_SELF_PICK", "You cannot pick yourself.");
-    invariant(next.players[newTarget]?.status === "trading", "POOL_TARGET_INACTIVE", "Pool targets must still be trading.");
+    const target = next.players[newTarget];
+    invariant(target?.status === "trading" && !target.removedAt, "POOL_TARGET_INACTIVE", "Pool targets must still be trading.");
     invariant(!slots.some(candidate => candidate.id !== slot.id && candidate.targetPlayerId === newTarget), "POOL_DUPLICATE_TARGET", "Use a different player in each pool slot.");
   }
   const priorTarget = slot.targetPlayerId;

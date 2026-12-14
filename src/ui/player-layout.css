@@ -16,6 +16,7 @@
 }
 
 .player-game .own-status > div { min-width: 0; }
+.player-game .own-status strong, .player-game .own-status span { overflow-wrap: anywhere; }
 .player-game .own-status__now { gap: 0.25rem; }
 .player-game .own-status__now .person { min-width: 0; }
 .player-game .own-status__now .person--prominent .avatar--large { width: 3rem; height: 3rem; font-size: 0.9rem; }
@@ -88,13 +89,16 @@
 
 .player-directory__tools {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
   margin-bottom: 0.65rem;
 }
 
-.player-directory__tools .search-box { min-width: 0; }
+.player-directory__tools .search-box { flex: 1 1 9rem; min-width: 0; }
+.player-directory__tools .remove-filter { min-height: 2.45rem; }
 .player-directory__quiet-status { margin: 0 0 0.5rem; color: var(--muted); font-size: 0.78rem; }
+.player-row__gift-status { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
 
 .player-directory__scroll {
   max-height: min(58vh, 38rem);
@@ -130,6 +134,21 @@
 .player-profile-disclosure__body { display: grid; gap: 0.65rem; padding-top: 0.65rem; }
 .player-profile-disclosure__body p { margin: 0; font-size: 0.84rem; line-height: 1.4; }
 
+.player-invite > summary { width: 100%; list-style: none; }
+.player-invite > summary::-webkit-details-marker { display: none; }
+.player-invite > summary::after {
+  width: 0.45rem;
+  height: 0.45rem;
+  margin-left: 0.35rem;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  content: "";
+  transform: translateY(-0.14rem) rotate(45deg);
+}
+.player-invite[open] > summary::after { transform: translateY(0.1rem) rotate(225deg); }
+.player-invite .qr-join { margin-top: 0.85rem; }
+.player-invite .qr-frame { width: min(100%, 14rem); }
+
 .game-over-hero {
   margin-bottom: 0.75rem;
   padding: clamp(1rem, 3vw, 1.5rem);
@@ -162,14 +181,17 @@
   .player-game .own-status__tokens { grid-column: 2; grid-row: 2; }
 }
 
-@media (max-width: 480px) {
-  .player-game { gap: 0.6rem; }
+@media (max-width: 560px) {
   .player-game .own-status { grid-template-columns: minmax(0, 1fr) auto; gap: 0.6rem; padding: 0.7rem; }
   .player-game .own-status__now { grid-column: 1 / -1; grid-row: auto; }
   .player-game .own-status__turn { grid-column: 1 / -1; grid-row: auto; padding: 0.5rem 0 0; border-top: 1px solid var(--line); border-left: 0; }
   .player-game .own-status__gift { grid-column: 1; grid-row: auto; }
   .player-game .own-status__tokens { grid-column: 2; grid-row: auto; }
   .player-game .own-status__now .person--prominent strong { font-size: 1.1rem; }
+}
+
+@media (max-width: 480px) {
+  .player-game { gap: 0.6rem; }
   .player-tabs { top: calc(var(--toolbar-height) + 0.2rem); margin: 0; padding: 0.22rem; }
   .player-tabs button { min-width: 4.2rem; min-height: 2.35rem; padding: 0.4rem 0.58rem; font-size: 0.82rem; }
   .player-directory { padding: 0.7rem; }
