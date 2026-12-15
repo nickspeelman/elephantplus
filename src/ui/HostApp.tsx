@@ -3,13 +3,20 @@ import type { BoxColor } from "../shared/domain";
 import { ApiError, apiRequest, clearCsrf, commandId, downloadJson } from "./api";
 import { getRoomTakeStages, type BoardTakeStage } from "./BoardTakeMoment";
 import { CloseGameControl } from "./CloseGameControl";
+import {
+  filterGifts,
+  filterPlayers,
+  GiftStatusControl,
+  PlayerStatusControl,
+  type GiftStatusFilter,
+  type PlayerStatusFilter,
+} from "./DirectoryFilters";
 import type { InitiativeResetStage } from "./InitiativeResetSplash";
 import { RejoinControl, type RejoinDetails } from "./RejoinControl";
 import {
   Busy,
   ConfirmForm,
   GiftRows,
-  giftsForPhase,
   Notice,
   Panel,
   Person,
@@ -29,7 +36,9 @@ import {
   pick,
   playerName,
   publicBoardFromResponse,
+  settlementView,
   text,
+  tradingOverMessage,
   type GiftView,
   type JsonRecord,
   type NormalizedSnapshot,
@@ -414,25 +423,30 @@ function HostActionPanel({ snapshot, send, exportGame, presentation, onPresentat
   const rollingIncrease = currentStage?.kind === "increase" && presentation?.stageEndsAt !== undefined;
   const splash = currentStage?.kind === "initiative-reset" ? currentStage : undefined;
   const stepLabel = splash ? `Begin pass ${splash.pass}` : nextStage?.kind === "initiative-reset" ? `Show pass ${nextStage.pass}`
-    : nextStage?.kind === "odds" ? "Show new odds" : nextStage?.kind === "locked" ? "Show lock" : undefined;
+    : nextStage?.kind === "increase" ? "Show lock odds change"
+      : nextStage?.kind === "odds" ? "Show new odds" : nextStage?.kind === "locked" ? "Show lock" : undefined;
+  const animationPrompt = rolling ? `Rolling for a defensive lock on ${currentStage.giftName}…`
+    : currentStage?.kind === "roll-result" && nextStage?.kind === "increase" ? "No defensive lock. The swap goes through."
+      : currentStage?.kind === "swap-allowed" ? `${currentStage.defenderName} allowed the swap.`
+        : currentStage?.kind === "increase" ? `Lock odds for ${currentStage.giftName}` : undefined;
   const pending = snapshot.pendingDefense;
   const decisionId = (pending && text(pick(pending, "defenderId", "playerId", "holderId"))) || snapshot.decisionPlayerId;
   const decision = snapshot.players.find((player) => player.id === decisionId);
   const scheduled = snapshot.players.find((player) => player.id === snapshot.scheduledPlayerId);
   const allows = (type: string) => !snapshot.legalActions.length || snapshot.legalActions.includes(type);
   const resumeOnly = snapshot.legalActions.length === 1 && snapshot.legalActions[0] === "RESUME_GAME";
-  const callOn = resumeOnly || rolling ? undefined : decision;
+  const callOn = resumeOnly || animationPrompt ? undefined : decision;
   const openerId = phase === "opening" ? callOn?.id : undefined;
   const spokenName = callOn && `${callOn.name} (${callOn.pronouns}), `;
-  const prompt = rolling ? `Rolling for a defensive lock on ${currentStage.giftName}…`
-    : spokenName && snapshot.prompt.startsWith(spokenName)
+  const prompt = animationPrompt ?? (spokenName && snapshot.prompt.startsWith(spokenName)
       ? `${snapshot.prompt.charAt(spokenName.length).toUpperCase()}${snapshot.prompt.slice(spokenName.length + 1)}`
-      : snapshot.prompt;
+      : snapshot.prompt);
   const giftsById = new Map(snapshot.gifts.map((gift) => [gift.id, gift]));
   const legalTargets = snapshot.legalTargets.map((target) => ({ ...target, photoUrl: giftsById.get(target.id)?.photoUrl ?? target.photoUrl }));
   const visibleTargets = legalTargets.filter((gift) => matchesHostSearch(targetQuery, gift.name, gift.holderName));
   const isSwap = phase === "round2" && allows("ROUND_2_SWAP");
   const isTake = phase === "round3" && allows("ROUND_3_TAKE");
+  const reveal = snapshot.revealed ? settlementView(snapshot) : undefined;
 
   useEffect(() => {
     setSelected(undefined);
@@ -457,9 +471,16 @@ function HostActionPanel({ snapshot, send, exportGame, presentation, onPresentat
   return (
     <Panel className="host-action-panel">
       <header className="host-prompt" aria-live="polite" aria-atomic="true">
-        <p className="eyebrow">{rolling || pending ? "Defensive lock" : callOn ? "Call on" : "Up next"}</p>
+        <p className="eyebrow">{rolling || pending ? "Defensive lock" : animationPrompt ? "Swap result" : callOn ? "Call on" : "Up next"}</p>
         {callOn && <Person player={callOn} prominent />}
         <h2>{prompt}</h2>
+        {phase === "reveal" && <p>{tradingOverMessage}</p>}
+        {reveal && (
+          <dl className="host-turn-context">
+            <div><dt>Red Mystery Box</dt><dd>{reveal.redResult} · {reveal.redHolderName}</dd></div>
+            <div><dt>Blue Mystery Box</dt><dd>{reveal.blueResult} · {reveal.blueHolderName}</dd></div>
+          </dl>
+        )}
         {(phase === "opening" || phase === "round2" || phase === "round3") && (
           <dl className="host-turn-context">
             {scheduled && <div><dt>Current turn</dt><dd>{scheduled.name}</dd></div>}
@@ -607,12 +628,16 @@ function HostGame({
   const tabButtons = useRef<Partial<Record<HostTab, HTMLButtonElement>>>({});
   const [playerQuery, setPlayerQuery] = useState("");
   const [giftQuery, setGiftQuery] = useState("");
+  const [giftStatus, setGiftStatus] = useState<GiftStatusFilter>("both");
+  const [playerStatus, setPlayerStatus] = useState<PlayerStatusFilter>("both");
   const hasPublicOrder = ["opening", "round2"].includes(snapshot.phase.toLowerCase());
   const canPause = snapshot.legalActions.includes("PAUSE_GAME");
   const tabs = HOST_TABS.filter(({ id }) => (id !== "order" || hasPublicOrder) && (id !== "tools" || canPause));
   const activeTab = tabs.some(({ id }) => id === tab) ? tab : "players";
-  const playerResults = snapshot.players.filter((player) => matchesHostSearch(playerQuery, player.name, player.pronouns, player.giftName));
-  const giftResults = giftsForPhase(snapshot.gifts, snapshot.phase).filter((gift) => matchesHostSearch(giftQuery, gift.name, gift.holderName));
+  const playerResults = filterPlayers(snapshot.players, snapshot.phase, playerStatus)
+    .filter((player) => matchesHostSearch(playerQuery, player.name, player.pronouns, player.giftName));
+  const giftResults = filterGifts(snapshot.gifts, snapshot.phase, giftStatus)
+    .filter((gift) => matchesHostSearch(giftQuery, gift.name, gift.holderName));
 
   function moveTab(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const count = tabs.length;
@@ -654,28 +679,32 @@ function HostGame({
           </div>
           <div className="host-tab-panel" role="tabpanel" id={`${tabId}-players-panel`} aria-labelledby={`${tabId}-players`} hidden={activeTab !== "players"}>
             <SearchBox value={playerQuery} onChange={setPlayerQuery} placeholder="Find a player" />
+            <PlayerStatusControl phase={snapshot.phase} value={playerStatus} onChange={setPlayerStatus} />
             <HostNameEditor kind="player" entries={snapshot.players} send={send} />
             <div className="host-scroll host-scroll--reference">
               {playerResults.length ? (
                 <PlayerRows players={playerResults} drawRoster={snapshot.players} showDrawWeight phase={snapshot.phase} onGiftSelect={(player) => {
                   setGiftQuery(player.giftName ?? "");
+                  setGiftStatus("both");
                   setTab("gifts");
                   tabButtons.current.gifts?.focus();
                 }} />
-              ) : <p className="empty-copy">No players match your search.</p>}
+              ) : <p className="empty-copy">No players match these filters.</p>}
             </div>
           </div>
           <div className="host-tab-panel" role="tabpanel" id={`${tabId}-gifts-panel`} aria-labelledby={`${tabId}-gifts`} hidden={activeTab !== "gifts"}>
             <SearchBox value={giftQuery} onChange={setGiftQuery} placeholder="Find a gift or holder" />
+            <GiftStatusControl value={giftStatus} onChange={setGiftStatus} />
             <HostNameEditor kind="gift" entries={snapshot.gifts.filter((gift) => !gift.isBox && gift.holderKind !== "wrapped")} send={send} />
             <div className="host-scroll host-scroll--reference">
               {giftResults.length ? (
-                <GiftRows gifts={giftResults} onHolderSelect={(gift) => {
+                <GiftRows gifts={giftResults} phase={snapshot.phase} onHolderSelect={(gift) => {
                   setPlayerQuery(gift.holderName);
+                  setPlayerStatus("both");
                   setTab("players");
                   tabButtons.current.players?.focus();
                 }} />
-              ) : <p className="empty-copy">No gifts match your search.</p>}
+              ) : <p className="empty-copy">No gifts match these filters.</p>}
             </div>
           </div>
           {hasPublicOrder && (
@@ -713,6 +742,7 @@ export default function HostApp() {
   const [snapshot, setSnapshot] = useState<NormalizedSnapshot>();
   const [source, setSource] = useState<unknown>();
   const [error, setError] = useState("");
+  const [undoing, setUndoing] = useState(false);
   const [presentation, setPresentation] = useState<RoomPresentation>();
   const presentationRef = useRef<RoomPresentation | undefined>(undefined);
   const channelRef = useRef<BroadcastChannel | undefined>(undefined);
@@ -744,7 +774,7 @@ export default function HostApp() {
     } catch { /* Keep the current animation in memory. */ }
   }, []);
 
-  const accept = useCallback((value: unknown) => {
+  const accept = useCallback((value: unknown, clearPresentation = false) => {
     const next = snapshotFrom(value);
     const previous = snapshotRef.current;
     if (previous?.id === next.id && (
@@ -757,7 +787,7 @@ export default function HostApp() {
         && next.round3Cycle && next.round3Cycle > previous.round3Cycle) {
         stages.push({ kind: "initiative-reset", key: `pass:${next.round3Cycle}`, pass: next.round3Cycle });
       }
-      const current = stages.length ? {
+      const current = clearPresentation ? undefined : stages.length ? {
         version: next.version,
         stages,
         index: 0,
@@ -876,7 +906,7 @@ export default function HostApp() {
         body: { commandId: attempt.id, expectedGameVersion: snapshot.version, type, payload },
       });
       if (actionRef.current === attempt) actionRef.current = undefined;
-      if (snapshotRef.current?.id === snapshot.id) accept(response);
+      if (snapshotRef.current?.id === snapshot.id) accept(response, type === "UNDO_LAST_HOST_ACTION");
     } catch (reason) {
       if (reason instanceof ApiError && reason.status < 500 && actionRef.current === attempt) actionRef.current = undefined;
       if (snapshotRef.current?.id === snapshot.id) {
@@ -970,6 +1000,19 @@ export default function HostApp() {
     ((snapshot.phase === "lobby" || snapshot.phase === "round3") && snapshot.players.length > 0)
     || ((snapshot.phase === "opening" || snapshot.phase === "round2") && snapshot.players.length > 1)
   );
+  const hostState = asRecord(pick(snapshot?.raw ?? {}, "host", "console"));
+  const undoAvailable = hostState.canUndo === true;
+  const undoLabel = text(hostState.undoLabel);
+
+  async function undoLastAction() {
+    if (undoing || !undoAvailable) return;
+    setUndoing(true);
+    try {
+      await send("UNDO_LAST_HOST_ACTION");
+    } catch { /* The console displays the server error. */ } finally {
+      setUndoing(false);
+    }
+  }
 
   return (
     <div className="host-view">
@@ -981,6 +1024,12 @@ export default function HostApp() {
             {snapshot && <button className="button button--quiet" type="button" onClick={() => window.open(boardUrl, "elephant-room-board")}>Open room board</button>}
             {snapshot && !snapshot.archived && snapshot.players.length > 0 && <RejoinControl key={`rejoin-${snapshot.id}`} players={snapshot.players} issue={recovery} />}
             {removalAvailable && <RemovePlayerControl key={snapshot.id} snapshot={snapshot} send={send} />}
+            {snapshot && !snapshot.archived && (
+              <button className="button button--quiet" type="button" onClick={() => void undoLastAction()} disabled={undoing || !undoAvailable}
+                title={undoAvailable ? (undoLabel ? `Undo ${undoLabel}` : undefined) : "No game action to undo"}>
+                {undoing ? "Undoing…" : "Undo last action"}
+              </button>
+            )}
             {snapshot && <CloseGameControl onConfirm={closeAndOpenNewGame} />}
             <button className="text-button" type="button" onClick={signOut}>Sign out</button>
           </>

@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { GameState } from "../src/shared/domain";
 import {
   deriveGameAnalytics,
   type AnalyticsEvent,
 } from "../src/worker/analytics";
+import { reconcileRound2Ledger } from "../src/worker/reconcile";
 
 function event(
   sequence: number,
@@ -260,5 +261,72 @@ describe("postgame analytics", () => {
       successfulSwapCount: 0,
       completed: true,
     }));
+  });
+
+  it("excludes the entire undone action from analytics while keeping the original events", () => {
+    const chainId = "chain";
+    const decisionId = "decision";
+    const events = [
+      event(1, "2026-12-10T18:00:00.000Z", "ROUND_3_STARTED"),
+      event(2, "2026-12-10T18:00:00.000Z", "INITIATIVE_DRAWN", { chainId, scheduledPlayerId: "A" }),
+      event(3, "2026-12-10T18:01:00.000Z", "DECISION_OFFERED", { chainId, decisionId, decidingPlayerId: "A" }),
+      event(4, "2026-12-10T18:02:00.000Z", "TAKE_ATTEMPTED", { chainId, decisionId, commandId: "mistake" }),
+      event(5, "2026-12-10T18:02:00.000Z", "SWAP_COMPLETED", {
+        chainId, decisionId, commandId: "mistake",
+        data: { attackerId: "A", displacedPlayerId: "B", targetGiftId: "gB", handedGiftId: "gA" },
+      }),
+      event(6, "2026-12-10T18:02:00.000Z", "GIFT_LOCKED", {
+        chainId, commandId: "mistake", data: { playerId: "A", giftId: "gB", cause: "take" },
+      }),
+      event(7, "2026-12-10T18:03:00.000Z", "HOST_ACTION_UNDONE", {
+        commandId: "undo", data: { originalCommandId: "mistake", originalEventId: "event-4" },
+      }),
+      event(8, "2026-12-10T18:04:00.000Z", "DECISION_RESOLVED", {
+        chainId, decisionId, commandId: "correction", data: { round: 3, actorId: "A", action: "pass-and-play" },
+      }),
+      event(9, "2026-12-10T18:04:00.000Z", "ROUND_3_TURN_ENDED", { chainId, commandId: "correction" }),
+      event(10, "2026-12-10T18:12:00.000Z", "EXCHANGE_CLOSED"),
+    ];
+    const before = structuredClone(events);
+
+    const analytics = deriveGameAnalytics(events, analyticsState());
+    expect(analytics.transfers.totals).toEqual({ deliberateTakes: 0, passiveHandoffs: 0 });
+    expect(analytics.locks).toEqual([]);
+    expect(analytics.decisionsByPlayer.A.qualifyingDecisions).toEqual([
+      expect.objectContaining({ kind: "pass-and-play", eventId: "event-8" }),
+    ]);
+    expect(analytics.promptToResolution[0]).toMatchObject({
+      decisionId, resolutionEventType: "DECISION_RESOLVED", wallMilliseconds: 3 * 60_000,
+    });
+    expect(analytics.chains).toEqual([expect.objectContaining({ chainId, completed: true, successfulSwapCount: 0 })]);
+    expect(events).toEqual(before);
+  });
+
+  it("reconciles Round 2 counts against the committed ledger after an undone swap", async () => {
+    const records = [
+      { command_id: "start", type: "ROUND_2_OPPORTUNITIES_CREDITED", data: { legalGiftIds: ["gift-a", "gift-b"] } },
+      { command_id: "mistake", type: "ROUND_2_SWAP_COMPLETED", data: { targetGiftId: "gift-a" } },
+      { command_id: "mistake", type: "ROUND_2_OPPORTUNITIES_CREDITED", data: { legalGiftIds: ["gift-b"] } },
+      { command_id: "undo", type: "HOST_ACTION_UNDONE", data: { originalCommandId: "mistake" } },
+      { command_id: "correction", type: "ROUND_2_SWAP_COMPLETED", data: { targetGiftId: "gift-b" } },
+    ].map(({ command_id, type, data }) => ({ command_id, type, data_json: JSON.stringify(data) }));
+    const bind = vi.fn(() => ({ all: async () => ({ results: records }) }));
+    const database = { prepare: () => ({ bind }) } as unknown as D1Database;
+    const state = analyticsState();
+    state.gifts = {
+      "gift-a": { id: "gift-a", kind: "ordinary", wrappedNumber: 1, photoRevision: 0, round2: { taken: 0, opportunities: 1 } },
+      "gift-b": { id: "gift-b", kind: "ordinary", wrappedNumber: 2, photoRevision: 0, round2: { taken: 1, opportunities: 1 } },
+    };
+
+    await expect(reconcileRound2Ledger(database, state, [{
+      type: "ROUND_2_RECONCILED",
+      at: "2026-12-10T18:00:00.000Z",
+      visibility: "public",
+      commandId: "round-three",
+      principal: { role: "host" },
+      phase: "round3",
+      data: {},
+    }], records.length)).resolves.toBeUndefined();
+    expect(bind).toHaveBeenCalledWith("game", "ROUND_2_OPPORTUNITIES_CREDITED", "ROUND_2_SWAP_COMPLETED", "HOST_ACTION_UNDONE", records.length);
   });
 });

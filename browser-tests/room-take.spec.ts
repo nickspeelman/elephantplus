@@ -35,6 +35,8 @@ function event(sequence: number, type: string, data: Record<string, unknown>) {
 
 const rollStage = { kind: "roll", key: "roll", giftName: "Lamp", oddsPercent: 98.2 } as const;
 const offerStage = { kind: "offer", key: "offer", giftName: "Lamp", defenderName: "Lee" } as const;
+const missStage = { kind: "roll-result", key: "miss", giftName: "Lamp" } as const;
+const allowedStage = { kind: "swap-allowed", key: "allowed", giftName: "Lamp", defenderName: "Lee" } as const;
 const increaseStage = {
   kind: "increase", key: "increase", giftName: "Lamp", beforePercent: 98.2, afterPercent: 100.9,
   increaseRange: { min: 1, max: 3 },
@@ -63,12 +65,13 @@ async function openBoard(page: Page) {
   return apiRequests;
 }
 
-async function publish(page: Page, state: ReturnType<typeof snapshot>, takeStage?: BoardTakeStage | InitiativeResetStage, takeStageEndsAt?: number) {
-  await page.evaluate(({ name, state, takeStage, takeStageEndsAt }) => {
+async function publish(page: Page, state: ReturnType<typeof snapshot>, takeStage?: BoardTakeStage | InitiativeResetStage, takeStageEndsAt?: number, publicEvents: ReturnType<typeof event>[] = []) {
+  await page.evaluate(({ name, state, takeStage, takeStageEndsAt, publicEvents }) => {
     const publisher = new BroadcastChannel(name);
     publisher.postMessage({ type: "snapshot", gameId: state.gameId, snapshot: state, takeStage, takeStageEndsAt });
+    if (publicEvents.length) publisher.postMessage({ type: "events", gameId: state.gameId, version: state.version, events: publicEvents });
     publisher.close();
-  }, { name: channelName, state, takeStage, takeStageEndsAt });
+  }, { name: channelName, state, takeStage, takeStageEndsAt, publicEvents });
 }
 
 function stage(page: Page, type: string) {
@@ -94,6 +97,15 @@ test("the room follows the host's roll result, odds reveal and lock updates", as
   await expect(offer).toContainText("Lock or allow the swap?");
 
   const swapped = snapshot(22, 109, "lee", true);
+  await publish(page, swapped, allowedStage);
+  const allowed = stage(page, "swap-allowed");
+  await expect(allowed).toContainText("Swap allowed");
+  await expect(allowed).toContainText("Lee allowed the swap.");
+  await expect(offer).toHaveCount(0);
+  await page.clock.runFor(12_000);
+  await expect(allowed).toBeVisible();
+  await expect(stage(page, "increase")).toHaveCount(0);
+
   await publish(page, swapped, increaseStage, await page.evaluate(() => Date.now() + 2_000));
   const increase = stage(page, "increase");
   const rolling = increase.locator('[data-room-odds-roll="rolling"]');
@@ -133,6 +145,27 @@ test("the room follows the host's roll result, odds reveal and lock updates", as
   expect(apiRequests).toEqual([]);
 });
 
+test("a missed defensive lock stays visible until the host starts the odds change", async ({ page }) => {
+  const apiRequests = await openBoard(page);
+  const swapped = snapshot(21, 104, "lee", true);
+  await publish(page, swapped, rollStage);
+  await expect(stage(page, "roll")).toBeVisible();
+  await publish(page, swapped, missStage);
+  const result = stage(page, "roll-result");
+  await expect(result).toContainText("No defensive lock");
+  await expect(result).toContainText("The swap goes through.");
+  await expect(stage(page, "offer")).toHaveCount(0);
+  await page.clock.runFor(12_000);
+  await expect(result).toBeVisible();
+  await expect(stage(page, "increase")).toHaveCount(0);
+
+  await publish(page, swapped, increaseStage, await page.evaluate(() => Date.now() + 2_000));
+  const increase = stage(page, "increase");
+  await expect(increase.locator('[data-room-odds-roll="rolling"]')).toBeVisible();
+  await expect(result).toHaveCount(0);
+  expect(apiRequests).toEqual([]);
+});
+
 test("a newer host snapshot interrupts the presentation and rejects late stages", async ({ page }) => {
   const apiRequests = await openBoard(page);
   const previous = snapshot(21, 109, "lee", true);
@@ -159,11 +192,33 @@ test("a newer host snapshot interrupts the presentation and rejects late stages"
   expect(apiRequests).toEqual([]);
 });
 
+test("the room announces a committed Undo and restores the previous turn prompt", async ({ page }) => {
+  const apiRequests = await openBoard(page);
+  await publish(page, snapshot(21, 104, "lee", true), allowedStage);
+  await expect(stage(page, "swap-allowed")).toBeVisible();
+
+  const restored = snapshot(22, 105, "lee");
+  await publish(page, restored, undefined, undefined, [event(105, "HOST_ACTION_UNDONE", {
+    originalCommandId: "allow-swap", originalEventId: "event-104", actionLabel: "Allow swap", publicSummary: "Host undid Allow swap",
+  })]);
+  const announcement = page.getByRole("status").filter({ hasText: "Host undid Allow swap" });
+  const actor = page.getByRole("region", { name: "Acting now" });
+  await expect(announcement).toBeVisible();
+  await expect(stage(page, "swap-allowed")).toHaveCount(0);
+  await expect(actor.getByRole("heading", { name: "Lee" })).toBeVisible();
+  await expect(actor.getByText("Lamp", { exact: true })).toBeVisible();
+  await page.clock.runFor(2_000);
+  await expect(announcement).toHaveCount(0);
+  expect(apiRequests).toEqual([]);
+});
+
 test("the room keeps the rejoin QR on the new pass splash until the host clears it", async ({ page }) => {
   const apiRequests = await openBoard(page);
   const newPass = { ...snapshot(21, 104), round3: { cycle: 2 } };
   const pass = page.getByRole("heading", { name: "Pass 2", exact: true });
+  const cooldown = page.getByText("Most lock odds gained during a turn cool off when it ends.", { exact: true });
   const qr = page.getByRole("group", { name: "Rejoin the room" }).getByRole("img", { name: /QR code/ });
+  await expect(cooldown).toHaveCount(0);
 
   await publish(page, newPass, { kind: "initiative-reset", key: "pass:2", pass: 2 });
   await expect(pass).toBeVisible();
@@ -175,6 +230,106 @@ test("the room keeps the rejoin QR on the new pass splash until the host clears 
   await publish(page, newPass);
   await expect(pass).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Waiting for the next draw", exact: true })).toBeVisible();
+  await expect(cooldown).toBeVisible();
   await expect(qr).toBeVisible();
+  expect(apiRequests).toEqual([]);
+});
+
+test("the room explains why trading ended and reveals both Mystery Box holders", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const apiRequests = await openBoard(page);
+  const initial = snapshot(21, 104);
+  const closed = {
+    ...initial,
+    phase: "reveal",
+    players: initial.players.map((player) => player.id === "lee"
+      ? { ...player, giftId: "box-red" }
+      : { ...player, status: "locked" }),
+    gifts: [
+      ...initial.gifts.filter((gift) => gift.id !== "lamp"),
+      { id: "box-red", name: "Mystery Box Red", color: "red", kind: "box", holderId: "lee", holder: { kind: "player", playerId: "lee", name: "Lee" }, state: "Always unlocked" },
+      { id: "box-blue", name: "Mystery Box Blue", color: "blue", kind: "box", holderId: "", holder: { kind: "host", slotId: "host-b" }, state: "Always unlocked" },
+    ],
+    settlement: { revealed: false },
+  };
+  await publish(page, closed);
+  const reason = page.getByText("Trading is over. Everyone has locked a gift or is holding a Mystery Box.", { exact: true });
+  const surveyReminder = page.getByText("Please complete the optional survey in ELEPHANT+ on your phone.", { exact: true });
+  const redCard = page.getByRole("article", { name: "Red Mystery Box" });
+  const blueCard = page.getByRole("article", { name: "Blue Mystery Box" });
+  await expect(page.getByRole("heading", { name: "Waiting for the Mystery Box reveal" })).toBeVisible();
+  await expect(reason).toBeVisible();
+  await expect(redCard).toHaveCount(0);
+  await expect(blueCard).toHaveCount(0);
+  await expect(surveyReminder).toHaveCount(0);
+
+  const revealed = {
+    ...closed, version: 22, eventCursor: 106,
+    settlement: { revealed: true, zonkColor: "red", zonkHolder: { kind: "player", playerId: "lee" } },
+  };
+  await publish(page, revealed);
+  await expect(reason).toBeVisible();
+  await expect(redCard).toContainText("Zonk");
+  await expect(redCard).toContainText("Held by Lee");
+  await expect(blueCard).toContainText("Good prize");
+  await expect(blueCard).toContainText("Held by Host");
+  await expect(surveyReminder).toBeInViewport({ ratio: 1 });
+  await expect(page.getByText("No direct pool winner", { exact: true })).toBeInViewport({ ratio: 1 });
+
+  await publish(page, { ...revealed, phase: "finished", version: 23 });
+  await expect(page.getByText("Game over", { exact: true })).toBeVisible();
+  await expect(surveyReminder).toBeInViewport({ ratio: 1 });
+  expect(apiRequests).toEqual([]);
+});
+
+test("the room directory filters gifts and Round 3 players and yields to a committed action", async ({ page }) => {
+  const apiRequests = await openBoard(page);
+  const round2 = snapshot(21, 104, "maya");
+  round2.phase = "round2";
+  round2.gifts[0]!.state = "Shielded";
+  await publish(page, round2);
+  await expect(page.getByText("Round 2", { exact: true })).toBeVisible();
+
+  const browse = page.getByRole("button", { name: "Browse gifts and players" });
+  const directory = page.getByRole("main", { name: "Room directory" });
+  const gifts = directory.getByRole("list", { name: "Gifts" });
+  const players = directory.getByRole("list", { name: "Players" });
+  const availability = directory.getByRole("group", { name: "Gift availability" });
+  const tradingStatus = directory.getByRole("group", { name: "Player trading status" });
+  const qr = page.getByRole("group", { name: "Rejoin the room" }).getByRole("img", { name: /QR code/ });
+
+  await browse.click();
+  await expect(availability.getByRole("button", { name: "Both", pressed: true })).toBeVisible();
+  await expect(gifts.getByRole("listitem")).toHaveCount(3);
+  await availability.getByRole("button", { name: "Unavailable", exact: true }).click();
+  await expect(gifts.getByRole("listitem")).toHaveCount(1);
+  await expect(gifts.getByText("Lamp", { exact: true })).toBeVisible();
+  await expect(gifts.getByRole("img", { name: "Shielded" })).toBeVisible();
+  await availability.getByRole("button", { name: "Available", exact: true }).click();
+  await expect(gifts.getByRole("listitem")).toHaveCount(2);
+  await expect(gifts.getByText("Lamp", { exact: true })).toHaveCount(0);
+  await directory.getByRole("button", { name: "Players", exact: true }).click();
+  await expect(players.getByRole("listitem")).toHaveCount(3);
+  await expect(tradingStatus).toHaveCount(0);
+  await expect(qr).toBeVisible();
+
+  await publish(page, snapshot(22, 107, "jo", true));
+  const acting = page.getByRole("region", { name: "Acting now" });
+  await expect(directory).toHaveCount(0);
+  await expect(acting.getByRole("heading", { name: "Jo" })).toBeVisible();
+  await browse.click();
+  await directory.getByRole("button", { name: "Players", exact: true }).click();
+  await tradingStatus.getByRole("button", { name: "Locked", exact: true }).click();
+  await expect(players.getByRole("listitem")).toHaveCount(1);
+  await expect(players.getByText("Maya", { exact: true })).toBeVisible();
+  await tradingStatus.getByRole("button", { name: "Still trading", exact: true }).click();
+  await expect(players.getByRole("listitem")).toHaveCount(2);
+  await expect(players.getByText("Jo", { exact: true })).toBeVisible();
+  await expect(players.getByText("Maya", { exact: true })).toHaveCount(0);
+  await tradingStatus.getByRole("button", { name: "Both", exact: true }).click();
+  await expect(players.getByRole("listitem")).toHaveCount(3);
+  await expect(qr).toBeVisible();
+  await page.getByRole("button", { name: "Back to live" }).click();
+  await expect(acting.getByRole("heading", { name: "Jo" })).toBeVisible();
   expect(apiRequests).toEqual([]);
 });

@@ -30,6 +30,24 @@ describe("player phone UI contracts", () => {
     expect(playerFeedbackOpen(snapshot)).toBe(true);
   });
 
+  it("keeps feedback available for a closed exchange while respecting unrevealed outcomes", () => {
+    const interrupted = normalizeSnapshot({
+      game: { id: "g1", phase: "round2", archived: true },
+      publicBoard: { gameId: "g1", phase: "round2", archived: true, settlement: { revealed: false } },
+      player: { playerId: "p1", feedbackOpen: true },
+    });
+    const cancelledLobby = normalizeSnapshot({
+      game: { id: "g2", phase: "lobby", archived: true },
+      publicBoard: { gameId: "g2", phase: "lobby", archived: true },
+      player: { playerId: "p2", feedbackOpen: false },
+    });
+
+    expect(interrupted.archived).toBe(true);
+    expect(interrupted.revealed).toBe(false);
+    expect(playerFeedbackOpen(interrupted)).toBe(true);
+    expect(playerFeedbackOpen(cancelledLobby)).toBe(false);
+  });
+
   it("keeps gift capture rear-facing and the tablist keyboard-operable", () => {
     const source = readFileSync(new URL("../src/ui/PlayerApp.tsx", import.meta.url), "utf8");
     expect(source).toContain('facing="environment"');

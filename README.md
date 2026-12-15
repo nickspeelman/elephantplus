@@ -136,7 +136,11 @@ npm run build
 
 The console always keeps scheduled player, current decision-maker, and next eligible draw separate. Reopening it reloads the stored prompt; committed rolls are never generated in the browser or rerolled on refresh.
 
-The room board shows the full order in Rounds 1 and 2, including token balances and the current shield in Round 2. In Round 3 it shows the players awaiting a draw and their weights. When initiative resets, the room sees a pass announcement. Click **Begin pass** when ready to draw again. The defensive lock roll reveals itself after two seconds. If it hits, record **Lock** or **Allow swap**. After a swap that changes the odds, the board spins through possible increases for two seconds and shows the actual increase. Click **Show new odds** to reveal the resulting percentage.
+The room board shows the full order in Rounds 1 and 2, including token balances and the current shield in Round 2. In Round 3 it shows the players awaiting a draw and their weights. When initiative resets, the room sees a pass announcement. Click **Begin pass** when ready to draw again. **Browse gifts and players** opens the board directory. It returns to the live view when the host records the next action. The host, player and room gift directories can show available gifts, unavailable gifts or both. In Round 3 the player directories can show who is still trading, who has locked or both.
+
+The defensive lock roll reveals its result after two seconds and waits. If it hits, record **Lock** or **Allow swap**. After a successful take, click **Show lock odds change** to spin through possible increases for two seconds and show the actual change. Click **Show new odds** to reveal the resulting percentage.
+
+Use **Undo last action** to correct the most recent recorded opening, swap, take, pass, or defensive decision. The room returns to the prior decision, and the export keeps the original action and the correction. After you reveal the Mystery Boxes, their results stay public. Players can submit the optional survey from their original room link after you close a game they started, using the browser they joined with.
 
 If a player closes the tab, have them scan the room QR again. It opens their seat if the browser still has its session. Otherwise, use **Rejoin codes** on the host console, pick their name, and either send the short link or read the three four-letter words to them. On their phone, they can enter the words on the rejoin screen. The words and link are two ways to use the same single-use credential.
 

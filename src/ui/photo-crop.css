@@ -73,7 +73,7 @@
   inset: 0;
   display: grid;
   place-items: center;
-  color: #211c3c;
+  color: var(--canvas);
   font-size: 0.85rem;
 }
 

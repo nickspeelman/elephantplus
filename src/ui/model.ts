@@ -39,6 +39,7 @@ export interface GiftView {
   photoRevision?: number;
   photoUrl?: string;
   isBox: boolean;
+  boxColor?: "red" | "blue";
 }
 
 export interface PoolSlotView {
@@ -110,11 +111,15 @@ export interface PublicEventView {
 export interface SettlementView {
   redResult: string;
   blueResult: string;
+  redHolderName: string;
+  blueHolderName: string;
   zonkHolderName: string;
   poolWinnerName?: string;
   poolMessage: string;
   prizeMessage?: string;
 }
+
+export const tradingOverMessage = "Trading is over. Everyone has locked a gift or is holding a Mystery Box.";
 
 export function asRecord(value: unknown): JsonRecord {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -194,6 +199,7 @@ function normalizeGift(value: unknown): GiftView {
   const kind = text(pick(g, "kind", "type")).toLowerCase();
   const name = text(pick(g, "name", "label", "color"), "Wrapped gift");
   const box = bool(pick(g, "isBox", "mysteryBox")) || kind.includes("box") || /^(red|blue)( mystery)? box$/i.test(name);
+  const color = text(pick(g, "color")).toLowerCase() || name.match(/\b(red|blue)\b/i)?.[1]?.toLowerCase();
   const state = explicitState || (bool(pick(g, "locked"))
     ? "Locked"
     : bool(pick(g, "shielded"))
@@ -224,6 +230,7 @@ function normalizeGift(value: unknown): GiftView {
       typeof pick(g, "photoRevision") === "number" ? numeric(pick(g, "photoRevision")) : undefined,
     photoUrl: text(pick(g, "photoUrl", "thumbnailUrl")) || undefined,
     isBox: box,
+    boxColor: box && (color === "red" || color === "blue") ? color : undefined,
   };
 }
 
@@ -542,5 +549,7 @@ export function settlementView(snapshot: NormalizedSnapshot): SettlementView {
   const prizeMessage = prizeGift && poolWinnerName
     ? `${poolWinnerName} chose ${prizeGift.name} from the host table.`
     : fallbackDisposition || undefined;
-  return { redResult, blueResult, zonkHolderName, poolWinnerName, poolMessage, prizeMessage };
+  const redHolderName = snapshot.gifts.find((gift) => gift.boxColor === "red")?.holderName ?? (zonkColor === "red" ? zonkHolderName : "Unknown");
+  const blueHolderName = snapshot.gifts.find((gift) => gift.boxColor === "blue")?.holderName ?? (zonkColor === "blue" ? zonkHolderName : "Unknown");
+  return { redResult, blueResult, redHolderName, blueHolderName, zonkHolderName, poolWinnerName, poolMessage, prizeMessage };
 }

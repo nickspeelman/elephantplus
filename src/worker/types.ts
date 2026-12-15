@@ -43,6 +43,7 @@ export interface GameRow {
   replacement_game_id: string | null;
   last_command_id: string | null;
   last_command_fingerprint: string | null;
+  host_undo_json?: string | null;
   rng_seed: string;
   created_at: string;
   updated_at: string;

@@ -345,6 +345,48 @@ assert(replayed.eventCount === exported.events.length && replayed.poolMatches, "
 checks.push(`event replay (${replayed.eventCount} events)`);
 checks.push("late bet, reveal, feedback, export, settlement");
 
+const afterFinishedArchive = (await host.request(`/api/host/games/${gameId}/close-and-new`, {
+  json: { commandId: commandId("archive-finished"), confirmation: "New Game" },
+})).body.snapshot.game;
+const archivedFeedbackPath = `/api/player/games/${gameCode}/feedback`;
+const archivedSeat = (await players[1].client.request(`/api/player/games/${gameCode}/snapshot`)).body.snapshot;
+assert(archivedSeat.game.archived && archivedSeat.player.feedbackOpen && !archivedSeat.player.feedbackSubmitted, "an original seat can still open the survey after the finished room closes");
+const lateFeedback = { commandId: commandId("feedback-after-archive"), answers: { engagement: "very_engaged" } };
+await new Client().request(archivedFeedbackPath, { json: lateFeedback, expectStatus: 401 });
+const savedLateFeedback = await players[1].client.request(archivedFeedbackPath, { json: lateFeedback });
+assert(savedLateFeedback.body.snapshot.player.feedbackSubmitted === true, "the closed room records the original seat's survey once");
+await players[1].client.request(archivedFeedbackPath, { json: lateFeedback });
+const secondSubmission = await players[1].client.request(archivedFeedbackPath, {
+  json: { ...lateFeedback, commandId: commandId("second-feedback") }, expectStatus: 409,
+});
+assert(secondSubmission.body.code === "feedback_already_submitted", "a second response is rejected after archive");
+const archivedSeatExport = (await host.request(`/api/host/games/${gameId}/export`)).body;
+assert(archivedSeatExport.feedback.length === 2 && archivedSeatExport.feedback.some((entry) => entry.answers.engagement === "very_engaged"), "the host can export a response saved after closing the room");
+
+const interruptedPlayerPath = `/api/player/games/${afterFinishedArchive.code}`;
+const interruptedGuest = new Client();
+await interruptedGuest.request(`${interruptedPlayerPath}/join`, {
+  json: { commandId: commandId("interrupted-guest"), joinNonce: randomUUID(), name: "Interrupted guest", pronouns: "they/them" },
+});
+const interruptedCommands = `/api/host/games/${afterFinishedArchive.id}/commands`;
+const interruptedLobby = (await host.request(`/api/host/games/${afterFinishedArchive.id}/snapshot`)).body.snapshot.game;
+const interruptedAssignment = (await host.request(interruptedCommands, {
+  json: { commandId: commandId("interrupted-assignment"), expectedGameVersion: interruptedLobby.version, type: "SET_BOX_ASSIGNMENT", payload: { zonkColor: "red" } },
+})).body.snapshot.game;
+await host.request(interruptedCommands, {
+  json: { commandId: commandId("interrupted-opening"), expectedGameVersion: interruptedAssignment.version, type: "START_OPENING", payload: {} },
+});
+const interruptedFeedback = { commandId: commandId("interrupted-feedback"), answers: { comment: "Thank you for hosting." } };
+await interruptedGuest.request(`${interruptedPlayerPath}/feedback`, { json: interruptedFeedback, expectStatus: 409 });
+await host.request(`/api/host/games/${afterFinishedArchive.id}/close-and-new`, {
+  json: { commandId: commandId("archive-interrupted"), confirmation: "New Game" },
+});
+const closedEarly = (await interruptedGuest.request(`${interruptedPlayerPath}/snapshot`)).body.snapshot;
+assert(closedEarly.game.archived && closedEarly.player.feedbackOpen && !closedEarly.player.feedbackSubmitted, "an interrupted exchange still offers feedback to its original seat");
+assert(!closedEarly.publicBoard.settlement?.revealed && !JSON.stringify(closedEarly).includes('"red":"zonk"'), "closing before reveal preserves the concealed box assignment");
+const savedEarlyFeedback = await interruptedGuest.request(`${interruptedPlayerPath}/feedback`, { json: interruptedFeedback });
+assert(savedEarlyFeedback.body.snapshot.player.feedbackSubmitted === true, "an interrupted exchange accepts feedback");
+
 const archiveLobby = (await host.request("/api/host/games", { json: { commandId: commandId("archive-fixture") } })).body.snapshot.game;
 const archiveGuest = new Client();
 await archiveGuest.request(`/api/player/games/${archiveLobby.code}/join`, {
@@ -362,6 +404,10 @@ assert(replacements[1].body.snapshot.game.id === replacement.id, "concurrent ret
 await host.request(archivePath, { json: { ...archiveBody, commandId: commandId("already-archived") }, expectStatus: 409 });
 const oldPlayer = (await archiveGuest.request(`/api/player/games/${archiveLobby.code}/snapshot`)).body.snapshot;
 assert(oldPlayer.publicBoard.archived === true && !JSON.stringify(oldPlayer).includes(replacement.code), "old phones see the closure and keep their existing seat");
+assert(oldPlayer.player.feedbackOpen === false, "closing an unstarted lobby leaves the survey closed");
+await archiveGuest.request(`/api/player/games/${archiveLobby.code}/feedback`, {
+  json: { commandId: commandId("lobby-feedback"), answers: {} }, expectStatus: 409,
+});
 const lateJoin = await new Client().request(`/api/player/games/${archiveLobby.code}/join`, {
   json: { commandId: commandId("after-archive"), joinNonce: randomUUID(), name: "Late guest", pronouns: "she/her" },
   csrf: false,
@@ -371,7 +417,7 @@ assert(lateJoin.body.code === "game_archived", "the closed lobby rejects new joi
 const archivedHistory = (await host.request(`/api/host/games/${archiveLobby.id}/export`)).body;
 assert(archivedHistory.events.filter((event) => event.type === "GAME_ARCHIVED").length === 1 && !archivedHistory.settlement, "the archived export records one closure without a settlement");
 assert((await replayExport(archivedHistory)).eventCount === archivedHistory.events.length, "the archived history can still be replayed");
-checks.push("typed confirmation, concurrent replacement retries, and archived history");
+checks.push("surveys after finished and interrupted room closures, typed confirmation, concurrent replacement retries, and archived history");
 
 let removalGame = (await host.request(`/api/host/games/${replacement.id}/snapshot`)).body;
 const removalCommands = `/api/host/games/${replacement.id}/commands`;
@@ -514,5 +560,76 @@ assert(removalHistory.lookup.players.length === 5, "historical seat pseudonyms i
 assert(!JSON.stringify(removalHistory).includes(removedHostSlot), "the history aliases departing-seat host slot IDs consistently");
 assert(removalHistory.replayVerification.poolMatches && (await replayExport(removalHistory)).poolMatches, "removed-player holdings and pool priority replay correctly");
 checks.push("removed-seat authentication, recovery revocation, host trades, and pool replay");
+
+const undoLobby = (await host.request("/api/host/games", { json: { commandId: commandId("undo-fixture") } })).body.snapshot.game;
+const undoPlayerPath = `/api/player/games/${undoLobby.code}`;
+const undoCommandPath = `/api/host/games/${undoLobby.id}/commands`;
+const undoSeats = [];
+for (const name of ["Undo Maya", "Undo Lee", "Undo Jo"]) {
+  const client = new Client();
+  const joined = (await client.request(`${undoPlayerPath}/join`, {
+    json: { commandId: commandId("undo-guest"), joinNonce: randomUUID(), name, pronouns: "they/them" },
+  })).body;
+  undoSeats.push({ client, id: joined.snapshot.player.playerId });
+}
+let undoGame = (await host.request(`/api/host/games/${undoLobby.id}/snapshot`)).body;
+async function undoFixtureCommand(type, payload = {}) {
+  const json = { commandId: commandId(type.toLowerCase()), expectedGameVersion: undoGame.snapshot.game.version, type, payload };
+  undoGame = (await host.request(undoCommandPath, { json })).body;
+  return json;
+}
+async function saveUndoFixturePick(seat, targetPlayerId) {
+  const response = (await seat.client.request(`${undoPlayerPath}/pool/0`, {
+    method: "PUT",
+    json: { commandId: commandId("undo-fixture-pick"), targetPlayerId },
+  })).body;
+  return { slot: response.snapshot.pool.slots[0], version: response.snapshot.pool.revision };
+}
+async function readUndoFixturePick(seat) {
+  return (await seat.client.request(`${undoPlayerPath}/snapshot`)).body.snapshot.pool.slots[0];
+}
+
+await undoFixtureCommand("SET_BOX_ASSIGNMENT", { zonkColor: "red" });
+await undoFixtureCommand("START_OPENING");
+while (!undoGame.publicBoard.roundDivider) {
+  const wrapped = undoGame.publicBoard.gifts.find(gift => gift.holder?.kind === "wrapped");
+  assert(wrapped, "an Undo fixture opener has a wrapped gift available");
+  await undoFixtureCommand("CONFIRM_OPENING", { giftId: wrapped.id, revealedName: `Undo ${wrapped.name}` });
+}
+await undoFixtureCommand("START_ROUND_2");
+while (!undoGame.publicBoard.roundDivider) await undoFixtureCommand("ROUND_2_PASS");
+await undoFixtureCommand("START_ROUND_3");
+await undoFixtureCommand("DRAW_ROUND_3");
+
+const lockedTargetId = undoGame.snapshot.host.decisionPlayerId;
+const [restoringSeat, editingSeat] = undoSeats.filter(({ id }) => id !== lockedTargetId);
+assert(lockedTargetId && restoringSeat && editingSeat, "a drawn ordinary-gift holder leaves two other seats to bet");
+const { slot: initialRestoredPick } = await saveUndoFixturePick(restoringSeat, lockedTargetId);
+await saveUndoFixturePick(editingSeat, lockedTargetId);
+const lockedCommand = await undoFixtureCommand("PASS_AND_LOCK");
+assert(undoGame.snapshot.host.canUndo && undoGame.publicBoard.players.some(player => player.id === lockedTargetId && player.status === "locked"), "the host can undo the committed lock");
+assert(!(await readUndoFixturePick(restoringSeat)).targetPlayerId && !(await readUndoFixturePick(editingSeat)).targetPlayerId, "the lock invalidates both picks in D1");
+const { slot: replacementPick, version: editedPoolRevision } = await saveUndoFixturePick(editingSeat, restoringSeat.id);
+
+const undoBody = await undoFixtureCommand("UNDO_LAST_HOST_ACTION");
+const undoVersion = undoGame.snapshot.game.version;
+assert(undoVersion === undoBody.expectedGameVersion + 1 && undoGame.snapshot.game.poolRevision === editedPoolRevision + 1, "Undo advances both versions after restoring an invalidated pick");
+assert(undoGame.snapshot.host.decisionPlayerId === lockedTargetId && !undoGame.snapshot.host.canUndo, "Undo restores the same decision and disarms itself");
+assert(undoGame.publicEvents.some(event => event.type === "HOST_ACTION_UNDONE" && event.data.originalCommandId === lockedCommand.commandId), "Undo records which original transaction it reversed");
+const [restoredPick, preservedPick] = await Promise.all([readUndoFixturePick(restoringSeat), readUndoFixturePick(editingSeat)]);
+assert(restoredPick.targetPlayerId === lockedTargetId && restoredPick.placedAt === initialRestoredPick.placedAt
+  && restoredPick.prioritySequence === initialRestoredPick.prioritySequence, "Undo restores the original pick with its placement time and priority");
+assert(preservedPick.targetPlayerId === restoringSeat.id && preservedPick.placedAt === replacementPick.placedAt
+  && preservedPick.prioritySequence === replacementPick.prioritySequence, "Undo preserves a replacement pick saved after the lock");
+const retriedUndo = (await host.request(undoCommandPath, { json: undoBody })).body;
+assert(retriedUndo.snapshot.game.version === undoVersion && retriedUndo.eventCursor === undoGame.eventCursor, "retrying the identical Undo returns the original result");
+
+await host.request(`/api/host/games/${undoLobby.id}/close-and-new`, {
+  json: { commandId: commandId("undo-archive"), confirmation: "New Game" },
+});
+const undoHistory = (await host.request(`/api/host/games/${undoLobby.id}/export`)).body;
+assert(undoHistory.events.filter(event => event.type === "HOST_ACTION_UNDONE").length === 1, "export records a single Undo");
+assert((await replayExport(undoHistory)).poolMatches, "export replay reproduces both the restored and preserved picks");
+checks.push("Undo restores invalidated pool priority and preserves a later player edit");
 
 console.log(`ELEPHANT+ live API smoke passed: ${checks.join("; ")}.`);

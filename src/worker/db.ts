@@ -1,4 +1,4 @@
-import type { EventDraft as EngineEvent, GameState, PlayerState, PoolSlot } from "../shared/domain";
+import type { EventDraft as EngineEvent, GameState, HostUndoFrame, PlayerState, PoolSlot } from "../shared/domain";
 import { reconcileRound2Ledger } from "./reconcile";
 import type { AuthSession, GameRow, PhotoRevision, PlayerRow } from "./types";
 import { HttpError } from "./types";
@@ -298,6 +298,7 @@ export interface CommitMainOptions {
   response: unknown;
   now: string;
   extraStatements?: D1PreparedStatement[];
+  undoFrame?: HostUndoFrame;
 }
 
 export async function commitMainMutation(db: D1Database, options: CommitMainOptions): Promise<boolean> {
@@ -324,7 +325,7 @@ export async function commitMainMutation(db: D1Database, options: CommitMainOpti
         `UPDATE games SET state_json = ?, phase = ?, roster_frozen = ?,
                 version = version + 1, pool_revision = pool_revision + ?,
                 ledger_sequence = ledger_sequence + ?, pool_open = ?, reveal_public = ?,
-                last_command_id = ?, last_command_fingerprint = ?, updated_at = ?
+                last_command_id = ?, last_command_fingerprint = ?, host_undo_json = ?, updated_at = ?
           WHERE id = ? AND version = ? AND ledger_sequence = ?`,
       )
       .bind(
@@ -337,6 +338,7 @@ export async function commitMainMutation(db: D1Database, options: CommitMainOpti
         options.state.settlement?.revealed ? 1 : 0,
         options.commandId,
         options.fingerprint,
+        options.undoFrame ? JSON.stringify(options.undoFrame) : null,
         options.now,
         options.row.id,
         options.row.version,
@@ -359,24 +361,27 @@ export async function commitMainMutation(db: D1Database, options: CommitMainOpti
   }
   const nextSlots = new Map(Object.values(options.state.pool.slotsByPlayer).flat()
     .map((slot) => [slot.id, slot]));
-  const invalidatedSlots = Object.values(options.previousState.pool.slotsByPlayer).flat()
+  const changedSlots = Object.values(options.previousState.pool.slotsByPlayer).flat()
     .flatMap((before) => {
       const after = nextSlots.get(before.id);
-      return before.targetPlayerId && after && !after.targetPlayerId ? [{ before, after }] : [];
+      return after && before.targetPlayerId !== after.targetPlayerId ? [{ before, after }] : [];
     });
-  for (const { before, after } of invalidatedSlots) {
+  for (const { before, after } of changedSlots) {
     statements.push(
       db
         .prepare(
           `UPDATE pool_picks
-              SET target_player_id = NULL, placed_at = NULL, priority_sequence = NULL,
+              SET target_player_id = ?, placed_at = ?, priority_sequence = ?,
                   revision = ?, updated_at = ?
             WHERE game_id = ? AND player_id = ? AND slot_index = ?
               AND EXISTS (SELECT 1 FROM games WHERE id = ? AND last_command_id = ? AND last_command_fingerprint = ?)`,
         )
         .bind(
+          after.targetPlayerId ?? null,
+          after.placedAt ?? null,
+          after.prioritySequence ?? null,
           after.editSequence ?? before.editSequence ?? options.row.ledger_sequence + 1,
-          options.now,
+          after.updatedAt ?? options.now,
           options.row.id,
           before.bettorId,
           before.index,
@@ -595,7 +600,7 @@ export async function archiveAndCreateGame(
       `UPDATE games
           SET archived_at = ?, replacement_game_id = ?, roster_frozen = 1,
               pool_open = 0, ledger_sequence = ledger_sequence + 1,
-              last_command_id = ?, last_command_fingerprint = ?, updated_at = ?
+              last_command_id = ?, last_command_fingerprint = ?, host_undo_json = NULL, updated_at = ?
         WHERE id = ? AND archived_at IS NULL AND version = ? AND ledger_sequence = ?`,
     ).bind(
       input.now,

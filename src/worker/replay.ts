@@ -97,7 +97,7 @@ export function replayPool(events: Record<string, unknown>[]): Record<string, Ar
     const bettorId = optionalString(data.bettorId) ?? optionalString(event.affectedPlayerId);
     const slotId = optionalString(data.slotId);
     const slotIndex = typeof data.slotIndex === "number" ? data.slotIndex : slotId ? slotIndexes.get(slotId) : undefined;
-    if (["POOL_PICK_CHANGED", "POOL_PICK_SET", "POOL_PICK_CLEARED"].includes(type)) {
+    if (["POOL_PICK_CHANGED", "POOL_PICK_SET", "POOL_PICK_CLEARED", "POOL_PICK_RESTORED"].includes(type)) {
       const index = slotIndex ?? Number(slotId?.match(/(\d+)$/u)?.[1]);
       if (!bettorId || !Number.isSafeInteger(index)) continue;
       slots.set(`${bettorId}:${index}`, {
@@ -154,6 +154,20 @@ export function verifyExportLedger(payload: unknown): ExportLedgerVerification {
   if (game.finalLedgerSequence !== events.length) throw new Error("The final ledger sequence does not match the event count.");
   const ids = events.map((event) => String(event.eventId));
   if (new Set(ids).size !== ids.length) throw new Error("The export contains duplicate event IDs.");
+
+  const firstEventIds = new Map<string, string>();
+  for (const event of events) {
+    const commandId = String(event.commandId ?? "");
+    if (event.type === "HOST_ACTION_UNDONE") {
+      const correction = record(event.data, "The undo has no original event reference.");
+      const originalCommandId = optionalString(correction.originalCommandId);
+      const originalEventId = originalCommandId && firstEventIds.get(originalCommandId);
+      if (!originalEventId || correction.originalEventId !== originalEventId || event.causationEventId !== originalEventId) {
+        throw new Error("The undo did not reference the first event in the original command.");
+      }
+    }
+    if (!firstEventIds.has(commandId)) firstEventIds.set(commandId, String(event.eventId));
+  }
 
   const replayed = replayEventsWithSecrets(events.map(toEventDraft));
   const projection = replayed.projection;

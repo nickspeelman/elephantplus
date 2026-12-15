@@ -1,5 +1,7 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { getRoomTakeStages } from "../src/ui/BoardTakeMoment";
+import { BoardTakeMoment, getRoomTakeStages } from "../src/ui/BoardTakeMoment";
 import { normalizePublicEvent, normalizeSnapshot, type JsonRecord } from "../src/ui/model";
 
 const snapshot = normalizeSnapshot({
@@ -26,7 +28,7 @@ describe("room take moments", () => {
     ]);
   });
 
-  it("shows the missed defensive roll with the take increase and keeps exact take odds", () => {
+  it("holds the missed defensive roll before the take increase and keeps exact take odds", () => {
     const stages = getRoomTakeStages(snapshot, [
       publicEvent("off", "DEFENSE_ROLLED", { giftId: "lamp", probability: 0.895, hit: false }),
       publicEvent("swap", "SWAP_COMPLETED", { targetGiftId: "lamp" }),
@@ -35,7 +37,8 @@ describe("room take moments", () => {
     ]);
     expect(stages).toMatchObject([
       { kind: "roll", key: "off" },
-      { kind: "increase", beforePercent: 89.5, afterPercent: 102.067, key: "rise", defensiveMiss: true },
+      { kind: "roll-result", giftName: "Lamp", key: "off:result" },
+      { kind: "increase", beforePercent: 89.5, afterPercent: 102.067, key: "rise" },
       { kind: "odds", afterPercent: 102.067, key: "rise:result" },
       { kind: "locked", holderName: "Lee", cause: "take", key: "lock" },
     ]);
@@ -54,16 +57,28 @@ describe("room take moments", () => {
     ]);
   });
 
-  it("shows odds directly after a subsequent decision to allow the swap", () => {
+  it("holds the accepted swap before the increase without rolling defense again", () => {
     const stages = getRoomTakeStages(snapshot, [
-      publicEvent("allow", "DEFENSIVE_DECISION_RESOLVED", { targetGiftId: "lamp", choice: "allow" }),
+      publicEvent("allow", "DEFENSIVE_DECISION_RESOLVED", { targetGiftId: "lamp", defenderId: "lee", choice: "allow" }),
       publicEvent("swap", "SWAP_COMPLETED", { targetGiftId: "lamp" }),
       publicEvent("rise", "LOCK_ODDS_CHANGED", { giftId: "lamp", before: 12, after: 13, trigger: "successful-player-take" }),
     ]);
     expect(stages).toStrictEqual([
+      { kind: "swap-allowed", key: "allow", giftName: "Lamp", defenderName: "Lee" },
       { kind: "increase", key: "rise", giftName: "Lamp", beforePercent: 12, afterPercent: 13 },
       { kind: "odds", key: "rise:result", giftName: "Lamp", afterPercent: 13 },
     ]);
+  });
+
+  it("keeps the resulting percentage off the board until the final odds reveal", () => {
+    const [increase, odds] = getRoomTakeStages(snapshot, [
+      publicEvent("rise", "LOCK_ODDS_CHANGED", { giftId: "lamp", before: 40, after: 52.5, trigger: "successful-player-take" }),
+    ]);
+    const increaseCard = renderToStaticMarkup(createElement(BoardTakeMoment, { stage: increase! }));
+    expect(increaseCard).toContain("+12.5 percentage points");
+    expect(increaseCard).not.toContain("52.5%");
+    const oddsCard = renderToStaticMarkup(createElement(BoardTakeMoment, { stage: odds! }));
+    expect(oddsCard).toContain("52.5%");
   });
 
   it("recovers the possible increase range from the committed sample", () => {

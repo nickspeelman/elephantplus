@@ -328,11 +328,11 @@ export function playerSnapshot(
   state: GameState,
   playerId: string,
   asOf: string,
-  extras: { photoRevisions: unknown[]; feedbackSubmitted: boolean; joinUrl: string },
+  extras: { photoRevisions: unknown[]; feedbackOpen?: boolean; feedbackSubmitted: boolean; joinUrl: string },
 ): Record<string, unknown> {
   const projection = getPlayerProjection(state, playerId, asOf);
   const viewer = projection.viewer as Record<string, unknown>;
-  const feedbackOpen = state.settlement?.revealed === true;
+  const feedbackOpen = extras.feedbackOpen ?? (state.settlement?.revealed === true);
   const slots = state.pool.slotsByPlayer[playerId] ?? [];
   const photoRows = extras.photoRevisions as Array<{ kind?: string; subjectId?: string; present?: boolean }>;
   const heldGift = heldGiftForPhoto(state, playerId);

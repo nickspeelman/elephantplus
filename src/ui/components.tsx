@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent,
 import QRCode from "qrcode";
 import elephantMark from "./elephant-white.png";
 import { apiRequest } from "./api";
+import { giftIsAvailable, giftsForPhase } from "./DirectoryFilters";
 import { InfoButton } from "./InfoButton";
 import { prepareCameraJpeg } from "./images";
 import { PhotoCrop } from "./PhotoCrop";
@@ -165,28 +166,6 @@ export function PublicOrder({ snapshot }: { snapshot: NormalizedSnapshot }) {
 
 function odds(value?: number): string {
   return value === undefined ? "—" : `${value.toFixed(1)}%`;
-}
-
-export function giftsForPhase(gifts: GiftView[], phase?: string): GiftView[] {
-  if (!phase) return gifts;
-  const normalized = phase.toLowerCase();
-  const boxesArePublic = normalized.includes("round3")
-    || normalized.includes("reveal")
-    || normalized.includes("settlement")
-    || normalized.includes("finished");
-  return boxesArePublic ? gifts : gifts.filter((gift) => !gift.isBox);
-}
-
-function giftIsAvailable(gift: GiftView): boolean {
-  if (gift.unavailableReason) return false;
-  const state = gift.state.toLowerCase();
-  return !(
-    /\blocked\b/.test(state)
-    || state.includes("shielded")
-    || state.includes("wrapped")
-    || state.includes("unavailable")
-    || state.includes("out of trading")
-  );
 }
 
 function giftUnavailableReason(gift: GiftView): string | undefined {
@@ -365,7 +344,7 @@ export function GiftRows({
       )}
       {visibleGifts.map((gift) => {
         const rowClass = gift.photoUrl ? "gift-row gift-row--with-photo" : "gift-row";
-        const available = giftIsAvailable(gift);
+        const available = giftIsAvailable(gift, selectable ? undefined : phase);
         const unopened = showOpeningStatus && gift.holderKind === "wrapped";
         const status = showOpeningStatus
           ? (unopened ? "Unopened" : "Opened")
@@ -416,7 +395,7 @@ export function GiftRows({
           ><PhotoImage className="gift-thumbnail" src={gift.photoUrl} />{contents}</button>
         ) : <div className={rowClass} key={gift.id || gift.name}><PhotoImage className="gift-thumbnail" src={gift.photoUrl} />{contents}</div>;
       })}
-      {!visibleGifts.length && <p className="empty-copy">No gifts match this search.</p>}
+      {!visibleGifts.length && <p className="empty-copy">No gifts match these filters.</p>}
     </div>
   );
 }
@@ -475,7 +454,7 @@ export function PlayerRows({
           </article>
         );
       })}
-      {!players.length && <p className="empty-copy">No players match this search.</p>}
+      {!players.length && <p className="empty-copy">No players match these filters.</p>}
     </div>
   );
 }
@@ -484,7 +463,7 @@ export function JoinQrImage({ url }: { url: string }) {
   const [image, setImage] = useState<{ url: string; source: string }>();
   useEffect(() => {
     let cancelled = false;
-    QRCode.toDataURL(url, { width: 560, margin: 2, color: { dark: "#17142eff", light: "#ffffffff" }, errorCorrectionLevel: "M" })
+    QRCode.toDataURL(url, { width: 560, margin: 2, color: { dark: "#0b1712ff", light: "#ffffffff" }, errorCorrectionLevel: "M" })
       .then((source) => { if (!cancelled) setImage({ url, source }); })
       .catch(() => { if (!cancelled) setImage(undefined); });
     return () => { cancelled = true; };

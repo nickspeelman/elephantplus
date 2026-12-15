@@ -5,8 +5,10 @@ import {
   createGame,
   giftInHostSlot,
   joinPlayer,
+  undoLastHostAction,
   type GameCommand,
   type GameState,
+  type HostUndoFrame,
   type PrizeHostSlotId,
 } from "../engine";
 import {
@@ -42,6 +44,7 @@ import { hostSnapshot, playerSnapshot } from "./projection";
 import { deriveCharacterRejoinCode, deriveRejoinCode, formatRejoinCode, recoveryCredentialDigest, shortRecoveryUrl } from "./recovery";
 import type { Env, GameRow, Variables } from "./types";
 import { HttpError, removedSeatError } from "./types";
+import { currentUndoFrame, recordUndoFrame } from "./undo";
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -143,6 +146,7 @@ async function buildHostEnvelope(
   at: string,
   publicEvents: unknown[] = [],
   eventCursor = row.ledger_sequence,
+  undoFrame: HostUndoFrame | undefined = currentUndoFrame(row, state),
 ) {
   const history = await recentPublicEvents(env.DB, row.id);
   const current = publicEvents.map((event) => {
@@ -155,6 +159,10 @@ async function buildHostEnvelope(
     photoRevisions: await photoRevisions(env.DB, row.id),
   });
   applyArchiveProjection(row, snapshot);
+  Object.assign(snapshot.host as Record<string, unknown>, {
+    canUndo: Boolean(undoFrame),
+    undoLabel: undoFrame ? `Undo the last ${undoFrame.actionLabel}` : undefined,
+  });
   const publicBoard = {
     ...(snapshot.publicBoard as Record<string, unknown>),
     eventCursor,
@@ -167,6 +175,10 @@ async function buildHostEnvelope(
     publicEvents,
     eventCursor,
   };
+}
+
+function feedbackIsOpen(row: Pick<GameRow, "reveal_public" | "archived_at" | "phase">): boolean {
+  return Boolean(row.reveal_public || (row.archived_at && row.phase !== "lobby"));
 }
 
 async function buildPlayerEnvelope(
@@ -184,6 +196,7 @@ async function buildPlayerEnvelope(
     .first<{ present: number }>();
   const snapshot = playerSnapshot(state, playerId, at, {
     photoRevisions: await photoRevisions(env.DB, row.id),
+    feedbackOpen: feedbackIsOpen(row),
     feedbackSubmitted: Boolean(feedback),
     joinUrl: joinUrl(env, state.code),
   });
@@ -206,10 +219,15 @@ function publicEventPayload(
   }] : []);
 }
 
-function mapHostCommand(state: GameState, body: Record<string, unknown>): GameCommand {
-  const commandId = requiredString(body.commandId, "commandId");
+function readExpectedGameVersion(body: Record<string, unknown>): number {
   const expectedVersion = Number(body.expectedGameVersion ?? body.expectedVersion);
   if (!Number.isSafeInteger(expectedVersion)) throw new HttpError(400, "expectedGameVersion is required.", "invalid_request");
+  return expectedVersion;
+}
+
+function mapHostCommand(state: GameState, body: Record<string, unknown>): GameCommand {
+  const commandId = requiredString(body.commandId, "commandId");
+  const expectedVersion = readExpectedGameVersion(body);
   const type = requiredString(body.type, "type");
   const payload = body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
     ? body.payload as Record<string, unknown>
@@ -579,12 +597,16 @@ app.post("/api/host/games/:game/commands", requireCsrf(), async (c) => {
   const auth = c.get("auth");
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const state = await hydrateState(c.env.DB, row);
-    const command = mapHostCommand(state, body);
     const at = now();
-    const result = applyGameCommand(state, command, await engineContext(row.rng_seed, commandId, at));
+    const context = await engineContext(row.rng_seed, commandId, at);
+    const command = body.type === "UNDO_LAST_HOST_ACTION" ? undefined : mapHostCommand(state, body);
+    const result = command
+      ? applyGameCommand(state, command, context)
+      : undoLastHostAction(state, { commandId, expectedVersion: readExpectedGameVersion(body) }, currentUndoFrame(row, state), context);
+    const undoFrame = command && recordUndoFrame(command, state, result.events);
     const publicEvents = publicEventPayload(row.id, commandId, row.ledger_sequence, result.events);
     const eventCursor = row.ledger_sequence + result.events.length;
-    const response = await buildHostEnvelope(c.env, row, result.state, at, publicEvents, eventCursor);
+    const response = await buildHostEnvelope(c.env, row, result.state, at, publicEvents, eventCursor, undoFrame);
     const committed = await commitMainMutation(c.env.DB, {
       row,
       previousState: state,
@@ -595,6 +617,7 @@ app.post("/api/host/games/:game/commands", requireCsrf(), async (c) => {
       actor: { role: "host", id: null, sessionId: auth.id },
       response,
       now: at,
+      undoFrame,
     });
     if (committed) {
       c.header("X-CSRF-Token", auth.csrfToken);
@@ -949,11 +972,10 @@ app.post("/api/player/games/:code/feedback", requireCsrf(), async (c) => {
   const body = await jsonBody(c);
   const row = await getGameByCode(c.env.DB, c.req.param("code"));
   if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
-  assertGameActive(row);
   const auth = c.get("auth");
   assertSessionGame(auth, row.id);
   if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
-  if (!row.reveal_public) throw new HttpError(409, "Feedback opens after the box reveal.", "feedback_not_open");
+  if (!feedbackIsOpen(row)) throw new HttpError(409, "Feedback opens after the reveal or when the host ends the exchange.", "feedback_not_open");
   const commandId = requiredString(body.commandId, "commandId");
   const answersJson = JSON.stringify(sanitizedFeedbackAnswers(body.answers));
   const surveyVersion = body.surveyVersion === undefined
@@ -962,7 +984,8 @@ app.post("/api/player/games/:code/feedback", requireCsrf(), async (c) => {
   await c.env.DB.prepare(
     `INSERT OR IGNORE INTO feedback
        (game_id, player_id, survey_version, answers_json, command_id, submitted_at)
-     SELECT ?, ?, ?, ?, ?, ? FROM games WHERE id = ? AND archived_at IS NULL
+     SELECT ?, ?, ?, ?, ?, ? FROM games WHERE id = ?
+       AND (reveal_public = 1 OR (archived_at IS NOT NULL AND phase <> 'lobby'))
        AND EXISTS (SELECT 1 FROM players WHERE game_id = games.id AND id = ? AND status <> 'removed')`,
   ).bind(row.id, auth.playerId, surveyVersion, answersJson, commandId, now(), row.id, auth.playerId).run();
   const stored = await c.env.DB.prepare(
@@ -985,8 +1008,10 @@ app.post("/api/player/games/:code/feedback", requireCsrf(), async (c) => {
   if (stored.survey_version !== surveyVersion || stored.answers_json !== answersJson) {
     throw new HttpError(409, "That feedback command was already used with different answers.", "idempotency_conflict");
   }
-  const state = await hydrateState(c.env.DB, row);
-  const response = await buildPlayerEnvelope(c.env, row, state, auth.playerId, now());
+  const current = await getGameById(c.env.DB, row.id);
+  if (!current) throw new HttpError(404, "Game not found.", "game_not_found");
+  const state = await hydrateState(c.env.DB, current);
+  const response = await buildPlayerEnvelope(c.env, current, state, auth.playerId, now());
   c.header("X-CSRF-Token", auth.csrfToken);
   return c.json(response);
 });

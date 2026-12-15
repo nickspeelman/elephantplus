@@ -1,5 +1,5 @@
 .board-take {
-  --board-take-accent: var(--blue);
+  --board-take-accent: var(--orange);
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
@@ -9,12 +9,16 @@
   border: 1px solid var(--line);
   border-left: 0.28rem solid var(--board-take-accent);
   border-radius: 0.7rem;
-  background: var(--surface-2);
+  background: linear-gradient(125deg, var(--surface-2), var(--surface));
 }
 
-.board-take--offer { --board-take-accent: var(--orange); }
-.board-take--increase, .board-take--odds { --board-take-accent: var(--mint); }
-.board-take--locked { --board-take-accent: var(--pink-bright); }
+.board-take--swap-allowed { --board-take-accent: var(--mint); }
+.board-take--locked {
+  --board-take-accent: var(--pink-bright);
+  background:
+    linear-gradient(115deg, rgb(var(--cranberry-rgb) / 0.15), transparent 68%),
+    linear-gradient(125deg, var(--surface-2), var(--surface));
+}
 
 .board-take__icon {
   position: relative;
@@ -23,6 +27,7 @@
   height: clamp(2.7rem, 5vw, 5rem);
   border-radius: 0.63rem;
   background: var(--canvas);
+  box-shadow: inset 0 0 0 1px var(--line);
   color: var(--board-take-accent);
 }
 
@@ -92,25 +97,6 @@
   font-weight: 850;
 }
 
-.board-take__meter {
-  height: clamp(0.25rem, 0.55vw, 0.5rem);
-  margin-top: 0.3rem;
-  overflow: hidden;
-  border-radius: 1rem;
-  background: var(--line);
-}
-
-.board-take__meter > span {
-  display: block;
-  width: 100%;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--board-take-accent);
-  transform: scaleX(var(--board-take-to));
-  transform-origin: left center;
-  animation: board-take-grow 525ms ease-out 100ms both;
-}
-
 .board-take__odds { animation: board-take-show 200ms ease-out both; }
 .board-take--roll .board-take__shackle { animation: board-take-turn 700ms steps(1, end) infinite; }
 
@@ -120,7 +106,6 @@
 }
 
 @keyframes board-take-show { from { opacity: 0; } to { opacity: 1; } }
-@keyframes board-take-grow { from { transform: scaleX(var(--board-take-from)); } }
 
 @media (min-width: 781px) and (max-height: 800px) {
   .board-take { padding-block: 0.65rem; }
@@ -135,6 +120,5 @@
 @media (prefers-reduced-motion: reduce) {
   .board-take__increase-preview { display: none; }
   .board-take--roll .board-take__shackle,
-  .board-take__odds,
-  .board-take__meter > span { animation: none; }
+  .board-take__odds { animation: none; }
 }

@@ -4,9 +4,9 @@ import { describe, expect, it } from "vitest";
 import {
   currentDrawOddsPercent,
   GiftRows,
-  giftsForPhase,
   PlayerRows,
 } from "../src/ui/components";
+import { filterGifts, filterPlayers, giftsForPhase, PlayerStatusControl } from "../src/ui/DirectoryFilters";
 import type { GiftView, PlayerView } from "../src/ui/model";
 
 function gift(overrides: Partial<GiftView> = {}): GiftView {
@@ -55,6 +55,36 @@ describe("shared directory odds", () => {
     const markup = markupFor(createElement(GiftRows, { gifts: [box], phase: "round3" }));
     expect(markup).toContain("status-chip--available\">Available</span>");
     expect(textFor(markup)).toContain("Always unlocked");
+  });
+
+  it("filters opening gifts by what can be opened and later gifts by their shown availability", () => {
+    const lamp = gift();
+    const wrapped = gift({ id: "wrapped", holderId: undefined, holderKind: "wrapped", state: "Wrapped" });
+    const shielded = gift({ id: "shielded", state: "Shielded" });
+    const locked = gift({ id: "locked", state: "Locked" });
+    const notLegal = gift({ id: "own", unavailableReason: "The acting player already holds this gift." });
+    const box = gift({ id: "box", state: "Always unlocked", isBox: true });
+
+    expect(filterGifts([lamp, wrapped, box], "opening", "available")).toEqual([wrapped]);
+    expect(filterGifts([lamp, wrapped, box], "opening", "unavailable")).toEqual([lamp]);
+    expect(filterGifts([lamp, shielded, box], "round2", "unavailable")).toEqual([shielded]);
+    expect(filterGifts([lamp, locked, notLegal, box], "round3", "available")).toEqual([lamp, box]);
+    expect(filterGifts([lamp, locked, notLegal, box], "round3", "unavailable")).toEqual([locked, notLegal]);
+  });
+
+  it("filters players in Round 3 by trading status with drawn players still trading", () => {
+    const awaiting = player({ id: "awaiting", drawStatus: "awaiting-draw" });
+    const drawn = player({ id: "drawn", drawStatus: "already-drawn-this-pass" });
+    const locked = player({ id: "locked", status: "locked", drawStatus: "out-of-draw" });
+    const roster = [awaiting, drawn, locked];
+
+    expect(filterPlayers(roster, "round2", "locked")).toEqual(roster);
+    expect(filterPlayers(roster, "round3", "trading")).toEqual([awaiting, drawn]);
+    expect(filterPlayers(roster, "round3", "locked")).toEqual([locked]);
+    expect(filterPlayers(roster, "round3", "both")).toEqual(roster);
+    const control = { value: "both" as const, onChange: () => {} };
+    expect(markupFor(createElement(PlayerStatusControl, { ...control, phase: "round2" }))).toBe("");
+    expect(markupFor(createElement(PlayerStatusControl, { ...control, phase: "round3" }))).toContain("Still trading");
   });
 
   it("renders authoritative defensive and conditional take odds compactly", () => {

@@ -28,7 +28,7 @@
 }
 
 .directory-odds__separator {
-  color: rgb(255 255 255 / 0.34);
+  color: var(--muted);
   font-weight: 500;
 }
 
@@ -57,7 +57,7 @@
   grid-column: 1 / -1;
   gap: 0.35rem;
   padding-top: 0.55rem;
-  border-top: 1px solid rgb(255 255 255 / 0.07);
+  border-top: 1px solid var(--line);
   color: var(--ink);
 }
 
@@ -74,15 +74,15 @@
 }
 
 .status-chip--available {
-  border-color: rgb(86 224 178 / 0.42);
-  background: rgb(86 224 178 / 0.08);
+  border-color: #608a69;
+  background: #203a2b;
   color: var(--mint);
 }
 
 .status-chip--unavailable {
-  border-color: rgb(255 120 111 / 0.42);
-  background: rgb(255 120 111 / 0.08);
-  color: #ffc1bc;
+  border-color: #a35e63;
+  background: #43282c;
+  color: #ffd0ca;
 }
 
 .gift-shield {
@@ -90,9 +90,9 @@
   width: 1.55rem;
   height: 1.55rem;
   place-items: center;
-  border: 1px solid rgb(117 186 255 / 0.4);
+  border: 1px solid #b49655;
   border-radius: 50%;
-  background: rgb(117 186 255 / 0.1);
+  background: #3b3522;
   font-size: 0.82rem;
   line-height: 1;
 }
@@ -101,14 +101,14 @@
   grid-column: span 2;
   align-content: center;
   padding: 0.45rem 0.55rem;
-  border: 1px solid rgb(255 255 255 / 0.08);
+  border: 1px solid var(--line);
   border-radius: 0.65rem;
-  background: rgb(255 255 255 / 0.025);
+  background: var(--surface-2);
 }
 
 .player-row.is-you .player-row__draw.directory-odds {
-  border-color: rgb(117 186 255 / 0.3);
-  background: rgb(117 186 255 / 0.055);
+  border-color: #a28245;
+  background: #303527;
 }
 
 .gift-row--button .directory-odds {

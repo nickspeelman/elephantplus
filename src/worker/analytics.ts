@@ -1,8 +1,10 @@
 import type { GameState, PauseInterval, PlayerId } from "../shared/domain";
 import { pauseAdjustedMilliseconds } from "../engine/math";
+import { hostActionUndoneEvent, undoneHostCommandIds } from "./reconcile";
 
 export interface AnalyticsEvent {
   eventId?: string;
+  commandId?: string;
   sessionSequence?: number;
   sequence?: number;
   timestamp: string;
@@ -555,7 +557,9 @@ export function deriveGameAnalytics(
   inputEvents: AnalyticsEvent[],
   state: GameState,
 ): GameAnalytics {
-  const events = chronological(inputEvents);
+  const undone = undoneHostCommandIds(inputEvents);
+  const events = chronological(inputEvents.filter(({ type, commandId }) =>
+    type !== hostActionUndoneEvent && (!commandId || !undone.has(commandId))));
   const pauseIntervals = structuredClone(state.pauses);
   const round3StartedAt = findRound3Start(events, state);
   const exchangeClosedAt = findExchangeClose(events, state);

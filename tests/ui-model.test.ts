@@ -132,7 +132,11 @@ describe("UI snapshot normalization", () => {
           { id: "p1", displayName: "Maya", pronouns: "she/her" },
           { id: "p2", displayName: "Lee", pronouns: "they/them" },
         ],
-        gifts: [{ id: "host-gift", kind: "ordinary", name: "Lamp", holder: { kind: "host", slotId: "host-a" } }],
+        gifts: [
+          { id: "host-gift", kind: "ordinary", name: "Lamp", holder: { kind: "host", slotId: "host-a" } },
+          { id: "red-box", kind: "box", color: "red", name: "Mystery Box Red", holder: { kind: "player", playerId: "p2", name: "Lee" } },
+          { id: "blue-box", kind: "box", color: "blue", name: "Mystery Box Blue", holder: { kind: "host", slotId: "host-b" } },
+        ],
         settlement: {
           revealed: true,
           zonkColor: "red",
@@ -145,6 +149,8 @@ describe("UI snapshot normalization", () => {
     expect(settlementView(snapshot)).toEqual({
       redResult: "Zonk",
       blueResult: "Good prize",
+      redHolderName: "Lee",
+      blueHolderName: "Host",
       zonkHolderName: "Lee",
       poolWinnerName: "Maya",
       poolMessage: "Maya made the earliest uninterrupted correct pick.",

@@ -8,12 +8,14 @@ import type {
   GameState,
   GiftId,
   Holder,
+  HostUndoFrame,
   HostSlotId,
   JoinPlayerInput,
   OpeningState,
   OrdinaryGiftState,
   PlayerId,
   PoolCommand,
+  PoolSlot,
   PrizeHostSlotId,
   Principal,
   Round3Turn,
@@ -1381,6 +1383,71 @@ export function applyGameCommand(state: GameState, command: GameCommand, context
     }
   }
   next.version += 1;
+  checkpoint(work);
+  assertGameInvariants(next);
+  return { state: next, events: work.events };
+}
+
+export function undoLastHostAction(
+  state: GameState,
+  input: { commandId: string; expectedVersion: number },
+  frame: HostUndoFrame | undefined,
+  context: EngineContext,
+): EngineResult {
+  requireVersion(state, input.expectedVersion);
+  invariant(frame && frame.before.version + 1 === state.version && !state.settlement?.revealed,
+    "UNDO_UNAVAILABLE", "There is no recent game action to undo.");
+  const now = context.clock.now();
+  const next = cloneState(frame.before);
+  next.version = state.version + 1;
+  for (const [id, player] of Object.entries(next.players)) {
+    const current = state.players[id];
+    if (current) player.knownBoxes = [...new Set([...player.knownBoxes, ...current.knownBoxes])];
+  }
+
+  const priorSlots = new Map(Object.values(next.pool.slotsByPlayer).flat().map((slot) => [slot.id, slot]));
+  next.pool.slotsByPlayer = structuredClone(state.pool.slotsByPlayer);
+  next.pool.nextSequence = state.pool.nextSequence;
+  const currentSlots = new Map(Object.values(next.pool.slotsByPlayer).flat().map((slot) => [slot.id, slot]));
+  const restored: PoolSlot[] = [];
+  for (const { slotId, editSequence } of frame.invalidatedPicks) {
+    const prior = priorSlots.get(slotId);
+    const current = currentSlots.get(slotId);
+    if (!prior?.targetPlayerId || !current || current.targetPlayerId || current.editSequence !== editSequence) continue;
+    Object.assign(current, prior, { updatedAt: now, editSequence: next.pool.nextSequence++ });
+    restored.push(current);
+  }
+  next.pool.revision = state.pool.revision + (restored.length || next.pool.status !== state.pool.status ? 1 : 0);
+
+  const work: Work = {
+    state: next,
+    events: [],
+    commandId: input.commandId,
+    principal: { role: "host" },
+    now,
+    context,
+  };
+  const originalEventId = `evt_${state.gameId}_${frame.originalCommandId}_1`;
+  emit(work, "HOST_ACTION_UNDONE", {
+    originalCommandId: frame.originalCommandId,
+    originalEventId,
+    actionLabel: frame.actionLabel,
+    publicSummary: `Host undid the last ${frame.actionLabel}.`,
+    previousPoolRevision: state.pool.revision,
+    poolRevision: next.pool.revision,
+  }, { causationId: originalEventId });
+  for (const slot of restored) {
+    emit(work, "POOL_PICK_RESTORED", {
+      slotId: slot.id,
+      slotIndex: slot.index,
+      bettorId: slot.bettorId,
+      targetPlayerId: slot.targetPlayerId,
+      placedAt: slot.placedAt,
+      prioritySequence: slot.prioritySequence,
+      updatedAt: slot.updatedAt,
+      editSequence: slot.editSequence,
+    }, { visibility: "player-private", privatePlayerId: slot.bettorId, affectedPlayerIds: [slot.bettorId], causationId: originalEventId });
+  }
   checkpoint(work);
   assertGameInvariants(next);
   return { state: next, events: work.events };

@@ -5,7 +5,7 @@
   height: 1.75rem;
   place-items: center;
   padding: 0;
-  border: 1px solid #655c85;
+  border: 1px solid #799682;
   border-radius: 50%;
   background: var(--surface-2);
   color: var(--ink);
@@ -28,7 +28,7 @@
   display: grid;
   place-items: center;
   padding: 0.85rem;
-  background: rgba(8, 6, 16, 0.8);
+  background: rgba(4, 18, 12, 0.82);
 }
 
 .info-dialog {
@@ -38,7 +38,7 @@
   overflow: auto;
   overscroll-behavior: contain;
   padding: 1.1rem;
-  border: 1px solid #655c85;
+  border: 1px solid #a28245;
   border-radius: 0.9rem;
   background: var(--surface);
   box-shadow: var(--shadow);

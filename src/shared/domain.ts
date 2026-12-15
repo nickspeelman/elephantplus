@@ -318,6 +318,13 @@ export interface PoolCommand {
 
 export interface EngineResult { state: GameState; events: EventDraft[] }
 
+export interface HostUndoFrame {
+  originalCommandId: CommandId;
+  actionLabel: string;
+  before: GameState;
+  invalidatedPicks: { slotId: string; editSequence: number }[];
+}
+
 export interface ReplayProjection {
   phase: Phase;
   gameVersion: number;

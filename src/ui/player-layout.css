@@ -12,7 +12,7 @@
 
 .player-game .own-status--action {
   border-color: var(--orange);
-  box-shadow: 0 0 0 2px rgb(255 180 74 / 0.12);
+  box-shadow: 0 0 0 2px rgb(var(--gold-rgb) / 0.2);
 }
 
 .player-game .own-status > div { min-width: 0; }
@@ -79,7 +79,7 @@
   overflow-x: hidden;
   border: 1px solid var(--line);
   border-radius: 0.85rem;
-  background: rgb(13 11 26 / 0.94);
+  background: var(--canvas);
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.2);
 }
 
@@ -100,13 +100,13 @@
 .player-tabs button:focus-visible { color: var(--ink); background: var(--surface-2); }
 
 .player-tabs button.is-active {
-  border-color: rgb(255 117 166 / 0.45);
-  background: var(--surface-3);
+  border-color: #c46c70;
+  background: #4d2530;
   color: var(--ink);
-  box-shadow: inset 0 -3px 0 var(--pink);
+  box-shadow: inset 0 -3px 0 var(--pink-bright);
 }
 
-.player-tabs__attention { color: var(--mint); font-size: 1.15em; }
+.player-tabs__attention { color: var(--orange); font-size: 1.15em; }
 .player-tab-panel { min-width: 0; scroll-margin-top: 9rem; }
 .player-tab-panel:focus { outline: none; }
 .player-directory .panel__header { margin-bottom: 0.65rem; }
@@ -177,11 +177,14 @@
 .game-over-hero {
   margin-bottom: 0.75rem;
   padding: clamp(1rem, 3vw, 1.5rem);
-  border: 1px solid rgb(86 224 178 / 0.45);
+  border: 1px solid #a28245;
   border-radius: var(--radius);
-  background: linear-gradient(135deg, rgb(86 224 178 / 0.14), rgb(33 28 60 / 0.96));
+  background-color: var(--surface-2);
+  background-image: radial-gradient(ellipse at top left, rgb(var(--gold-rgb) / 0.14), transparent 65%);
+  box-shadow: inset 0 1px rgb(var(--gold-rgb) / 0.2);
 }
 
+.game-over-hero > .eyebrow { color: var(--orange); }
 .game-over-hero h2 { margin-bottom: 0.35rem; font-size: clamp(1.55rem, 5vw, 2.4rem); }
 .game-over-hero h2 { scroll-margin-top: 10rem; }
 .game-over-hero > p:not(.eyebrow) { margin-bottom: 0.75rem; color: var(--muted); line-height: 1.45; }
@@ -191,7 +194,7 @@
   margin-bottom: 0.75rem;
   padding: 0.7rem;
   border-radius: 0.7rem;
-  background: rgb(13 11 26 / 0.35);
+  background: var(--canvas);
 }
 .game-over-hero__summary span, .game-over-hero__summary small { color: var(--muted); }
 .game-over-hero__summary strong { font-size: 1.15rem; overflow-wrap: anywhere; }
@@ -223,6 +226,7 @@
   .player-directory .panel__header { display: flex; flex-direction: row; align-items: baseline; margin-bottom: 0.5rem; }
   .player-directory .panel__header p { font-size: 0.76rem; }
   .player-directory__tools { align-items: stretch; flex-direction: column; gap: 0.45rem; margin-bottom: 0.5rem; }
+  .player-directory__tools .search-box { flex: none; }
   .player-directory__tools .search-box input { min-height: 2.45rem; }
   .player-directory__scroll { max-height: 56vh; scrollbar-gutter: auto; }
   .player-live-summary { align-items: stretch; flex-direction: column; }

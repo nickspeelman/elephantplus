@@ -18,8 +18,10 @@ import {
   poolFavoritePlayerIds,
   replayEvents,
   replayEventsWithSecrets,
+  undoLastHostAction,
 } from "../src/engine";
 import { hostControls, playerSnapshot } from "../src/worker/projection";
+import { replayPool, verifyExportLedger } from "../src/worker/replay";
 
 interface Fixture {
   state: GameState;
@@ -95,6 +97,120 @@ function fixtureInRound3(playerCount = 3): Fixture {
 }
 
 describe("ELEPHANT+ engine full flow", () => {
+  it("replays an undone Round 2 swap, then a different recorded response", () => {
+    const f = fixtureInRound2();
+    const before = f.state;
+    const targetGiftId = before.round2!.turn!.decision.legalGiftIds[0]!;
+    const originalStart = f.events.length;
+    f.command("ROUND_2_SWAP", { targetGiftId });
+    const originalCommandId = f.events[originalStart]!.commandId;
+    expect(f.state.holderByGift[targetGiftId]).not.toEqual(before.holderByGift[targetGiftId]);
+    const undo = undoLastHostAction(f.state, {
+      commandId: "undo-swap",
+      expectedVersion: f.state.version,
+    }, { originalCommandId, actionLabel: "swap", before, invalidatedPicks: [] }, f.context);
+    const correction = undo.events[0]!;
+    f.state = undo.state;
+    f.events.push(...undo.events);
+    f.command("ROUND_2_PASS");
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+    expect(f.state.holderByGift[targetGiftId]).toEqual(before.holderByGift[targetGiftId]);
+    const tampered = structuredClone(f.events);
+    tampered.find(event => event.type === "HOST_ACTION_UNDONE")!.data.originalCommandId = "start-round-2";
+    expect(() => replayEvents(tampered)).toThrow(/latest undoable host action/);
+
+    const exported = {
+      game: { finalLedgerSequence: f.events.length },
+      events: structuredClone(f.events).map((event, index) => ({
+        ...event,
+        eventId: index === originalStart ? correction.causationId : `event-${index + 1}`,
+        sessionSequence: index + 1,
+        timestamp: event.at,
+        causationEventId: event.causationId,
+      })),
+      finalState: f.state,
+      replayProjection: buildReplayProjection(f.state),
+    };
+    expect(verifyExportLedger(exported).poolMatches).toBe(true);
+    const wrongEventId = exported.events[originalStart + 1]!.eventId;
+    const exportedCorrection = exported.events.find(event => event.type === "HOST_ACTION_UNDONE")!;
+    exportedCorrection.causationEventId = wrongEventId;
+    exportedCorrection.data.originalEventId = wrongEventId;
+    expect(() => verifyExportLedger(exported)).toThrow(/first event in the original command/);
+  });
+
+  it("replays a host correction without undoing the intervening private pool edit", () => {
+    const f = fixtureInRound3(4);
+    f.command("DRAW_ROUND_3");
+    const actor = f.state.round3!.scheduledPlayerId!;
+    const [earlyBettor, laterBettor, replacement] = f.playerIds.filter(id => id !== actor);
+    const savePick = (bettorId: string, targetPlayerId: string, commandId: string): void => {
+      const result = applyPoolCommand(f.state, {
+        type: "SET_POOL_PICK",
+        commandId,
+        expectedPoolRevision: f.state.pool.revision,
+        playerId: bettorId,
+        slotId: f.state.pool.slotsByPlayer[bettorId]![0]!.id,
+        targetPlayerId,
+      }, f.context);
+      f.state = result.state;
+      f.events.push(...result.events);
+      f.clock.advance(1_000);
+    };
+    savePick(earlyBettor!, actor, "first-pick");
+    savePick(laterBettor!, actor, "second-pick");
+    const before = f.state;
+    const actionStart = f.events.length;
+    f.command("PASS_AND_LOCK");
+    const originalCommandId = f.events[actionStart]!.commandId;
+    const invalidatedPicks = f.events.slice(actionStart).flatMap(event =>
+      event.type === "POOL_PICK_INVALIDATED"
+        ? [{ slotId: event.data.slotId as string, editSequence: event.data.editSequence as number }]
+        : []);
+    savePick(laterBettor!, replacement!, "replacement-pick");
+
+    const undo = undoLastHostAction(f.state, {
+      commandId: "undo-lock",
+      expectedVersion: f.state.version,
+    }, { originalCommandId, actionLabel: "pass and lock", before, invalidatedPicks }, f.context);
+    const priorSlot = before.pool.slotsByPlayer[earlyBettor!]![0]!;
+    const stream = [...f.events, ...undo.events];
+    expect(replayEvents(stream)).toEqual(buildReplayProjection(undo.state));
+    expect(replayPool(stream.map(({ type, data }) => ({ type, data })))).toMatchObject({
+      [earlyBettor!]: [{ targetPlayerId: actor, prioritySequence: priorSlot.prioritySequence }],
+      [laterBettor!]: [{ targetPlayerId: replacement }],
+    });
+    const tampered = structuredClone(stream);
+    tampered.find(event => event.type === "POOL_PICK_RESTORED")!.data.prioritySequence = undo.state.pool.nextSequence;
+    expect(() => replayEvents(tampered)).toThrow(/previously invalidated slot/);
+  });
+
+  it("replays reopening the pool when undo restores the last trading turn before reveal", () => {
+    const f = fixtureInRound3(2);
+    f.command("DRAW_ROUND_3");
+    f.command("PASS_AND_LOCK");
+    f.command("DRAW_ROUND_3");
+    const before = f.state;
+    const actionStart = f.events.length;
+    f.command("PASS_AND_LOCK");
+    expect(f.state.phase).toBe("reveal");
+    expect(f.state.pool.status).toBe("frozen");
+
+    const undo = undoLastHostAction(f.state, {
+      commandId: "undo-exchange-close",
+      expectedVersion: f.state.version,
+    }, {
+      originalCommandId: f.events[actionStart]!.commandId,
+      actionLabel: "pass and lock",
+      before,
+      invalidatedPicks: [],
+    }, f.context);
+    expect(undo.state.phase).toBe("round3");
+    expect(undo.state.pool.status).toBe("open");
+    expect(undo.state.pool.revision).toBe(f.state.pool.revision + 1);
+    expect(replayEvents([...f.events, ...undo.events])).toEqual(buildReplayProjection(undo.state));
+  });
+
   it("requires an audited manual Mystery Box assignment without consuming game RNG", () => {
     const clock = new TestClock("2026-12-10T18:00:00.000Z");
     const random = new SequenceRandom([0.75], 0.5);

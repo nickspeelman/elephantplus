@@ -12,6 +12,7 @@ import type {
   Phase,
   PlayerId,
   PoolSlot,
+  PoolState,
   ReplayProjection,
   SecretReplayProjection,
   SettlementState,
@@ -110,6 +111,7 @@ interface EventReplayWork {
   phase: Phase;
   gameVersion: number;
   poolRevision: number;
+  poolStatus: PoolState["status"];
   playerOrder: PlayerId[];
   lockedPlayers: Set<PlayerId>;
   boxGiftIds: Partial<Record<BoxColor, GiftId>>;
@@ -138,6 +140,32 @@ const POOL_ONLY_EVENT_TYPES = new Set([
   "POOL_PICK_UNCHANGED",
   "POOL_PICK_CHANGED",
 ]);
+
+interface ReplayUndoFrame {
+  commandId: string;
+  before: EventReplayWork;
+  invalidations: EventDraft[];
+}
+
+function isUndoableCommand(events: EventDraft[]): boolean {
+  const first = events[0];
+  if (!first || first.principal.role !== "host") return false;
+  switch (first.type) {
+    case "GIFT_REVEALED":
+    case "TAKE_ATTEMPTED":
+    case "DEFENSIVE_DECISION_RESOLVED":
+      return true;
+    case "OPENING_CALLED":
+      return events.some(event => event.type === "GIFT_REVEALED");
+    case "ROUND_2_OPPORTUNITIES_CREDITED":
+      return events.some(event => event.type === "DECISION_RESOLVED"
+        && event.data.round === 2 && ["pass", "swap"].includes(String(event.data.action)));
+    case "DECISION_RESOLVED":
+      return first.data.round === 3 && ["pass-and-lock", "pass-and-play"].includes(String(first.data.action));
+    default:
+      return false;
+  }
+}
 
 function replayFail(message: string, event?: EventDraft, details?: Record<string, unknown>): never {
   throw new RuleError("REPLAY_MISMATCH", message, {
@@ -195,6 +223,73 @@ function projectionFromReplay(work: EventReplayWork): ReplayProjection {
 
 function slotById(work: EventReplayWork, slotId: string): PoolSlot | undefined {
   return Object.values(work.poolSlots).flat().find(slot => slot.id === slotId);
+}
+
+function undoReplayAction(
+  work: EventReplayWork,
+  frame: ReplayUndoFrame | undefined,
+  correction: EventDraft,
+  restorations: EventDraft[],
+): EventReplayWork {
+  const data = correction.data;
+  replayAssert(
+    frame && frame.commandId === data.originalCommandId
+      && typeof data.originalEventId === "string" && data.originalEventId.length > 0
+      && correction.causationId === data.originalEventId
+      && correction.principal.role === "host" && correction.visibility === "public",
+    "The undo did not reference the latest undoable host action.",
+    correction,
+  );
+  replayAssert(correction.phase === frame.before.phase, "The undo recorded the wrong restored phase.", correction);
+  const expectedSlots = new Map<string, PoolSlot>();
+  for (const invalidation of frame.invalidations) {
+    const slotId = invalidation.data.slotId as string;
+    const current = slotById(work, slotId);
+    if (current && !current.targetPlayerId && current.editSequence === invalidation.data.editSequence) {
+      expectedSlots.set(slotId, current);
+    }
+  }
+  const poolChange = expectedSlots.size > 0 || work.poolStatus !== frame.before.poolStatus;
+  const expectedRevision = work.poolRevision + Number(poolChange);
+  replayAssert(
+    data.previousPoolRevision === work.poolRevision && data.poolRevision === expectedRevision,
+    "The undo did not match the reconstructed pool revision.",
+    correction,
+  );
+  let lastEditSequence = Math.max(0, ...Object.values(work.poolSlots).flat().map(slot => slot.editSequence ?? 0));
+  for (const restoration of restorations) {
+    const pick = restoration.data;
+    const slotId = pick.slotId as string;
+    const prior = slotById(frame.before, slotId);
+    const current = expectedSlots.get(slotId);
+    const editSequence = pick.editSequence;
+    replayAssert(
+      current && prior?.targetPlayerId && Number.isSafeInteger(editSequence)
+        && typeof editSequence === "number" && editSequence > lastEditSequence
+        && pick.bettorId === current.bettorId && pick.slotIndex === current.index
+        && pick.targetPlayerId === prior.targetPlayerId && pick.placedAt === prior.placedAt
+        && pick.prioritySequence === prior.prioritySequence && pick.updatedAt === correction.at
+        && restoration.at === correction.at && restoration.visibility === "player-private"
+        && restoration.privatePlayerId === current.bettorId,
+      "The undo restored a pool pick that did not match the previously invalidated slot.",
+      restoration,
+    );
+    current.targetPlayerId = prior.targetPlayerId;
+    current.placedAt = prior.placedAt;
+    current.prioritySequence = prior.prioritySequence;
+    current.updatedAt = correction.at;
+    current.editSequence = editSequence;
+    lastEditSequence = editSequence;
+    expectedSlots.delete(slotId);
+  }
+  replayAssert(expectedSlots.size === 0, "The undo omitted an unchanged invalidated pool pick.", correction);
+  return {
+    ...frame.before,
+    gameVersion: work.gameVersion + 1,
+    poolRevision: expectedRevision,
+    poolSlots: work.poolSlots,
+    invalidationCommands: work.invalidationCommands,
+  };
 }
 
 function applyPoolEvent(work: EventReplayWork, event: EventDraft): boolean {
@@ -478,6 +573,7 @@ function applyReplayEvent(
     }
     case "POOL_OPENED":
       work.poolRevision = data.poolRevision as number;
+      work.poolStatus = "open";
       return;
     case "POOL_SLOTS_CREATED":
       work.poolSlots = structuredClone(data.slotsByPlayer as Record<PlayerId, PoolSlot[]>);
@@ -602,6 +698,7 @@ function applyReplayEvent(
     }
     case "POOL_CLOSED":
       work.poolRevision = data.poolRevision as number;
+      work.poolStatus = "frozen";
       return;
     case "EXCHANGE_CLOSED":
       work.settlement = { revealed: false };
@@ -698,11 +795,12 @@ export function replayEventsWithSecrets(events: EventDraft[]): ReplayWithSecrets
     }
   }
 
-  const work: EventReplayWork = {
+  let work: EventReplayWork = {
     created: false,
     phase: "lobby",
     gameVersion: 0,
     poolRevision: 0,
+    poolStatus: "closed",
     playerOrder: [],
     lockedPlayers: new Set(),
     boxGiftIds: {},
@@ -722,11 +820,34 @@ export function replayEventsWithSecrets(events: EventDraft[]): ReplayWithSecrets
   };
 
   let checkpointCount = 0;
+  let undoFrame: ReplayUndoFrame | undefined;
   for (const group of groups) {
     const domainEvents = group.filter(event => event.type !== "STATE_COMMITTED");
     const hasCheckpoint = group.some(event => event.type === "STATE_COMMITTED");
     const poolOnly = domainEvents.length > 0 && domainEvents.every(event => POOL_ONLY_EVENT_TYPES.has(event.type));
-    if (hasCheckpoint && !poolOnly) work.gameVersion += 1;
+    const correction = domainEvents.find(event => event.type === "HOST_ACTION_UNDONE");
+    if (correction) {
+      const restorations = domainEvents.slice(1);
+      replayAssert(
+        hasCheckpoint && domainEvents[0] === correction && group.at(-1)?.type === "STATE_COMMITTED"
+          && restorations.every(event => event.type === "POOL_PICK_RESTORED"),
+        "The undo transaction did not contain the expected correction and checkpoint.",
+        correction,
+      );
+      work = undoReplayAction(work, undoFrame, correction, restorations);
+      undoFrame = undefined;
+    } else {
+      const orphanRestore = domainEvents.find(event => event.type === "POOL_PICK_RESTORED");
+      replayAssert(!orphanRestore, "A pool pick restoration had no host undo.", orphanRestore);
+      if (hasCheckpoint && !poolOnly) {
+        undoFrame = isUndoableCommand(domainEvents) ? {
+          commandId: domainEvents[0]!.commandId,
+          before: structuredClone(work),
+          invalidations: domainEvents.filter(event => event.type === "POOL_PICK_INVALIDATED"),
+        } : undefined;
+        work.gameVersion += 1;
+      }
+    }
     const willClose = group.some(event => event.type === "EXCHANGE_CLOSED");
     for (const event of group) {
       if (event.type === "STATE_COMMITTED") {
@@ -736,7 +857,7 @@ export function replayEventsWithSecrets(events: EventDraft[]): ReplayWithSecrets
           reconstructed: projectionFromReplay(work),
           checkpoint: expected,
         });
-      } else {
+      } else if (!correction) {
         applyReplayEvent(work, event, willClose);
       }
     }
