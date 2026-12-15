@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { BoardTakeStage } from "../src/ui/BoardTakeMoment";
 
 const gameId = "room-take-rehearsal";
 const timestamp = "2026-12-14T18:00:00.000Z";
@@ -31,18 +32,11 @@ function event(sequence: number, type: string, data: Record<string, unknown>) {
   return { id: `event-${sequence}`, sequence, timestamp, type, data };
 }
 
-const lampTarget = { kind: "player", playerId: "lee", giftId: "lamp" };
-const defenseEvents = [
-  event(101, "TAKE_ATTEMPTED", { attackerId: "maya", target: lampTarget, handedGiftId: "puzzle" }),
-  event(102, "DEFENSE_ROLLED", { attackerId: "maya", defenderId: "lee", giftId: "lamp", probability: 0.982, roll: 0.14, hit: true }),
-  event(103, "DEFENSIVE_DECISION_OFFERED", { defenderId: "lee", attackerId: "maya", targetGiftId: "lamp", choices: ["lock", "allow"] }),
-];
-const takeEvents = [
-  event(105, "DEFENSIVE_DECISION_RESOLVED", { choice: "allow", defenderId: "lee", attackerId: "maya", targetGiftId: "lamp" }),
-  event(106, "SWAP_COMPLETED", { attackerId: "maya", displacedPlayerId: "lee", target: lampTarget, targetGiftId: "lamp", handedGiftId: "puzzle" }),
-  event(107, "LOCK_ODDS_CHANGED", { giftId: "lamp", trigger: "successful-player-take", before: 98.2, increase: 2.7, after: 100.9 }),
-  event(108, "GIFT_LOCKED", { playerId: "maya", giftId: "lamp", cause: "take", lockOdds: 100.9 }),
-];
+const rollStage = { kind: "roll", key: "roll", giftName: "Lamp", oddsPercent: 98.2 } as const;
+const offerStage = { kind: "offer", key: "offer", giftName: "Lamp", defenderName: "Lee" } as const;
+const increaseStage = { kind: "increase", key: "increase", giftName: "Lamp", beforePercent: 98.2, afterPercent: 100.9 } as const;
+const oddsStage = { kind: "odds", key: "odds", giftName: "Lamp", afterPercent: 100.9 } as const;
+const lockStage = { kind: "locked", key: "locked", giftName: "Lamp", holderName: "Maya", cause: "take" } as const;
 
 async function openBoard(page: Page) {
   const apiRequests: string[] = [];
@@ -65,45 +59,55 @@ async function openBoard(page: Page) {
   return apiRequests;
 }
 
-async function publish(page: Page, state: ReturnType<typeof snapshot>, events: ReturnType<typeof event>[] = []) {
-  await page.evaluate(({ name, state, events }) => {
+async function publish(page: Page, state: ReturnType<typeof snapshot>, takeStage?: BoardTakeStage) {
+  await page.evaluate(({ name, state, takeStage }) => {
     const publisher = new BroadcastChannel(name);
-    publisher.postMessage({ type: "snapshot", gameId: state.gameId, snapshot: state });
-    if (events.length) publisher.postMessage({ type: "events", gameId: state.gameId, version: state.version, events });
+    publisher.postMessage({ type: "snapshot", gameId: state.gameId, snapshot: state, takeStage });
     publisher.close();
-  }, { name: channelName, state, events });
+  }, { name: channelName, state, takeStage });
 }
 
 function stage(page: Page, type: string) {
   return page.getByRole("status").and(page.locator(`[data-room-stage="${type}"]`));
 }
 
-test("the room stages a recorded defensive roll, offer, and locked take", async ({ page }) => {
+test("the room holds each roll, offer, odds increase and lock until the host advances", async ({ page }) => {
   const apiRequests = await openBoard(page);
-  await publish(page, snapshot(21, 104, "lee"), defenseEvents);
+  const defense = snapshot(21, 104, "lee");
+  await publish(page, defense, rollStage);
 
   const roll = stage(page, "roll");
   await expect(roll).toContainText("Checking for a defensive lock");
-  await expect(roll).toContainText("Defensive lock offered");
   await expect(roll).toContainText("98.2% defensive lock odds");
   await expect(stage(page, "offer")).toHaveCount(0);
-  await page.clock.runFor(1_200);
+  await page.clock.runFor(12_000);
+  await expect(roll).toBeVisible();
+  await expect(stage(page, "offer")).toHaveCount(0);
+  await publish(page, defense, offerStage);
   const offer = stage(page, "offer");
   await expect(offer).toContainText("Lee can lock Lamp");
   await expect(offer).toContainText("Lock or allow the swap?");
 
-  await publish(page, snapshot(22, 109, "lee", true), takeEvents);
+  const swapped = snapshot(22, 109, "lee", true);
+  await publish(page, swapped, increaseStage);
   const increase = stage(page, "increase");
   await expect(increase).toContainText("+2.7 percentage points");
-  await expect(increase).toContainText("100.0%");
+  await expect(increase).not.toContainText("100.0%");
   await expect(increase.locator(".board-take__icon--closed")).toHaveCount(0);
   await expect(stage(page, "locked")).toHaveCount(0);
-  await page.clock.runFor(1_200);
+  await page.clock.runFor(12_000);
+  await expect(increase).toBeVisible();
+  await publish(page, swapped, oddsStage);
+  await expect(stage(page, "odds")).toContainText("100.0%");
+  await expect(stage(page, "locked")).toHaveCount(0);
+  await publish(page, swapped, lockStage);
   const lock = stage(page, "locked");
   await expect(lock).toContainText("Take lock");
   await expect(lock.locator(".board-take__icon--closed")).toBeVisible();
   await expect(lock).toContainText("Maya keeps Lamp");
-  await page.clock.runFor(1_200);
+  await page.clock.runFor(12_000);
+  await expect(lock).toBeVisible();
+  await publish(page, swapped);
   await expect(lock).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Acting now" }).getByRole("heading", { name: "Lee" })).toBeVisible();
   expect(apiRequests).toEqual([]);
@@ -111,21 +115,23 @@ test("the room stages a recorded defensive roll, offer, and locked take", async 
 
 test("a newer host snapshot interrupts the presentation and rejects late stages", async ({ page }) => {
   const apiRequests = await openBoard(page);
-  await publish(page, snapshot(21, 109, "lee", true), takeEvents);
+  const previous = snapshot(21, 109, "lee", true);
+  await publish(page, previous, increaseStage);
   await expect(stage(page, "increase")).toBeVisible();
 
   await publish(page, snapshot(22, 111, "jo", true));
   await expect(page.getByRole("region", { name: "Acting now" }).getByRole("heading", { name: "Jo" })).toBeVisible();
   await expect(page.locator("[data-room-stage]")).toHaveCount(0);
-  await page.evaluate(({ name, gameId, late }) => {
+  await page.evaluate(({ name, gameId, previous, late, lockStage }) => {
     const observer = new MutationObserver(() => {
       if (document.querySelector("[data-room-stage]")) document.documentElement.dataset.staleRoomStage = "true";
     });
     observer.observe(document.body, { childList: true, subtree: true });
     const publisher = new BroadcastChannel(name);
+    publisher.postMessage({ type: "snapshot", gameId, snapshot: previous, takeStage: lockStage });
     publisher.postMessage({ type: "events", gameId, version: 21, events: [late] });
     publisher.close();
-  }, { name: channelName, gameId, late: event(109, "GIFT_LOCKED", { playerId: "maya", giftId: "lamp", cause: "take" }) });
+  }, { name: channelName, gameId, previous, lockStage, late: event(109, "GIFT_LOCKED", { playerId: "maya", giftId: "lamp", cause: "take" }) });
   await page.clock.runFor(3_000);
   await expect(page.locator("[data-room-stage]")).toHaveCount(0);
   await expect(page.locator("html")).not.toHaveAttribute("data-stale-room-stage", "true");

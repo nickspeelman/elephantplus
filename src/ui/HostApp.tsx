@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import type { BoxColor } from "../shared/domain";
 import { ApiError, apiRequest, clearCsrf, commandId, downloadJson } from "./api";
+import { getRoomTakeStages, type BoardTakeStage } from "./BoardTakeMoment";
 import { CloseGameControl } from "./CloseGameControl";
+import { RejoinControl, type RejoinDetails } from "./RejoinControl";
 import {
   Busy,
   ConfirmForm,
@@ -21,6 +23,7 @@ import {
 import {
   asArray,
   asRecord,
+  normalizePublicEvent,
   normalizeSnapshot,
   pick,
   playerName,
@@ -36,6 +39,30 @@ import "./host-layout.css";
 
 const LAST_GAME_KEY = "elephant-host-last-game";
 const previousGameKey = (gameId: string) => `elephant-host-previous-game-${gameId}`;
+const presentationKey = (gameId: string) => `elephant-host-presentation-${gameId}`;
+
+interface RoomPresentation {
+  version: number;
+  stages: BoardTakeStage[];
+  index: number;
+}
+
+const nextStageLabel: Record<BoardTakeStage["kind"], string> = {
+  roll: "Start roll",
+  "roll-result": "Reveal roll",
+  offer: "Reveal roll",
+  increase: "Show odds increase",
+  odds: "Show new odds",
+  locked: "Show lock",
+};
+
+function restorePresentation(snapshot: NormalizedSnapshot): RoomPresentation | undefined {
+  try {
+    const stored = sessionStorage.getItem(presentationKey(snapshot.id));
+    const value = stored ? JSON.parse(stored) as RoomPresentation : undefined;
+    if (value?.version === snapshot.version && value.stages?.[value.index]) return value;
+  } catch { /* The animation is usable without storage. */ }
+}
 
 function snapshotFrom(value: unknown): NormalizedSnapshot {
   return normalizeSnapshot(value);
@@ -264,30 +291,16 @@ function RemovePlayerControl({ snapshot, send }: {
 function HostLobby({
   snapshot,
   onCommand,
-  onRecovery,
 }: {
   snapshot: NormalizedSnapshot;
   onCommand: (type: string, payload?: JsonRecord) => Promise<void>;
-  onRecovery: (playerId: string) => Promise<string>;
 }) {
   const joinUrl = useJoinUrl(snapshot);
-  const [recovery, setRecovery] = useState<{ playerId: string; url: string }>();
   const [boxSetup, setBoxSetup] = useState<{ selected?: BoxColor; saved?: BoxColor }>();
   const [boxSetupBusy, setBoxSetupBusy] = useState(false);
   const [boxSetupError, setBoxSetupError] = useState("");
   const [starting, setStarting] = useState(false);
-  const [error, setError] = useState("");
   const boxSetupDirty = boxSetup?.selected !== boxSetup?.saved;
-  async function issue(playerId: string) {
-    setError("");
-    try {
-      const url = await onRecovery(playerId);
-      setRecovery({ playerId, url });
-      await navigator.clipboard?.writeText(url).catch(() => undefined);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not issue a recovery link.");
-    }
-  }
 
   async function toggleBoxSetup() {
     if (boxSetup) { setBoxSetup(undefined); return; }
@@ -337,19 +350,10 @@ function HostLobby({
           {snapshot.players.map((player) => (
             <div key={player.id} className="roster-list__row">
               <Person player={player} />
-              <button className="text-button" type="button" onClick={() => issue(player.id)}>Issue recovery link</button>
             </div>
           ))}
           {!snapshot.players.length && <p className="empty-copy">Waiting for the first player to scan the code.</p>}
         </div>
-        {recovery && (
-          <Notice tone="warning">
-            <strong>Private, single-use link for {playerName(snapshot, recovery.playerId)}</strong>
-            <span className="selectable-link">{recovery.url}</span>
-            <button className="text-button" type="button" onClick={() => navigator.clipboard?.writeText(recovery.url)}>Copy link</button>
-          </Notice>
-        )}
-        {error && <Notice tone="error">{error}</Notice>}
       </Panel>
       <Panel
         className="host-lobby-boxes"
@@ -390,10 +394,12 @@ function HostLobby({
   );
 }
 
-function HostActionPanel({ snapshot, send, exportGame }: {
+function HostActionPanel({ snapshot, send, exportGame, presentation, onPresentationStep }: {
   snapshot: NormalizedSnapshot;
   send: (type: string, payload?: JsonRecord) => Promise<void>;
   exportGame: () => Promise<void>;
+  presentation?: RoomPresentation;
+  onPresentationStep: (skip?: boolean) => void;
 }) {
   const [selected, setSelected] = useState<GiftView>();
   const [targetQuery, setTargetQuery] = useState("");
@@ -460,7 +466,19 @@ function HostActionPanel({ snapshot, send, exportGame }: {
       </header>
 
       <div className="host-answer">
-        {resumeOnly ? (
+        {presentation ? (
+          <div className="host-presentation">
+            <p className="eyebrow">Room animation · {presentation.index + 1} of {presentation.stages.length}</p>
+            <div className="decision-buttons">
+              <button className="button button--primary button--large" type="button" onClick={() => onPresentationStep()}>
+                {presentation.stages[presentation.index + 1] ? nextStageLabel[presentation.stages[presentation.index + 1]!.kind] : "Finish animation"}
+              </button>
+              {presentation.index + 1 < presentation.stages.length && (
+                <button className="button button--quiet" type="button" onClick={() => onPresentationStep(true)}>Skip animation</button>
+              )}
+            </div>
+          </div>
+        ) : resumeOnly ? (
           <button className="button button--primary button--large" type="button" onClick={() => act("RESUME_GAME")} disabled={busy}>Resume active clock</button>
         ) : pending ? (
           <div className="decision-buttons">
@@ -570,25 +588,24 @@ function HostGame({
   snapshot,
   send,
   exportGame,
-  onRecovery,
+  presentation,
+  onPresentationStep,
 }: {
   snapshot: NormalizedSnapshot;
   send: (type: string, payload?: JsonRecord) => Promise<void>;
   exportGame: () => Promise<void>;
-  onRecovery: (playerId: string) => Promise<string>;
+  presentation?: RoomPresentation;
+  onPresentationStep: (skip?: boolean) => void;
 }) {
   const tabId = useId();
   const [tab, setTab] = useState<HostTab>("players");
   const tabButtons = useRef<Partial<Record<HostTab, HTMLButtonElement>>>({});
   const [playerQuery, setPlayerQuery] = useState("");
   const [giftQuery, setGiftQuery] = useState("");
-  const [recoveryLink, setRecoveryLink] = useState("");
-  const [recoveryPlayerId, setRecoveryPlayerId] = useState("");
-  const [recoveryError, setRecoveryError] = useState("");
-  const [recovering, setRecovering] = useState(false);
   const hasPublicOrder = ["opening", "round2"].includes(snapshot.phase.toLowerCase());
-  const activeTab = tab === "order" && !hasPublicOrder ? "players" : tab;
-  const tabs = HOST_TABS.filter(({ id }) => id !== "order" || hasPublicOrder);
+  const canPause = snapshot.legalActions.includes("PAUSE_GAME");
+  const tabs = HOST_TABS.filter(({ id }) => (id !== "order" || hasPublicOrder) && (id !== "tools" || canPause));
+  const activeTab = tabs.some(({ id }) => id === tab) ? tab : "players";
   const playerResults = snapshot.players.filter((player) => matchesHostSearch(playerQuery, player.name, player.pronouns, player.giftName));
   const giftResults = giftsForPhase(snapshot.gifts, snapshot.phase).filter((gift) => matchesHostSearch(giftQuery, gift.name, gift.holderName));
 
@@ -608,23 +625,9 @@ function HostGame({
     setTab(nextTab);
   }
 
-  async function issueRecovery() {
-    if (!recoveryPlayerId) return;
-    setRecoveryError("");
-    setRecovering(true);
-    try {
-      const link = await onRecovery(recoveryPlayerId);
-      setRecoveryLink(link);
-      await navigator.clipboard?.writeText(link).catch(() => undefined);
-    } catch (reason) {
-      setRecoveryError(reason instanceof Error ? reason.message : "Could not issue a recovery link.");
-    } finally {
-      setRecovering(false);
-    }
-  }
   return (
     <div className="host-workspace">
-      <HostActionPanel snapshot={snapshot} send={send} exportGame={exportGame} />
+      <HostActionPanel snapshot={snapshot} send={send} exportGame={exportGame} presentation={presentation} onPresentationStep={onPresentationStep} />
       <aside className="host-sidebar" aria-label="Game information">
         <Panel className="host-reference">
           <div className="host-tabs" role="tablist" aria-label="Game information">
@@ -686,25 +689,13 @@ function HostGame({
               {!snapshot.recentEvents.length && <li className="muted">Committed actions will appear here.</li>}
             </ol>
           </div>
-          <div className="host-tab-panel" role="tabpanel" id={`${tabId}-tools-panel`} aria-labelledby={`${tabId}-tools`} hidden={activeTab !== "tools"}>
-            <div className="tool-buttons">
-              {snapshot.legalActions.includes("PAUSE_GAME") && <button className="button button--quiet" type="button" onClick={() => void send("PAUSE_GAME").catch(() => undefined)}>Pause active clock</button>}
-              <label>
-                <span>Recover a player’s existing seat</span>
-                <select value={recoveryPlayerId} onChange={(event) => {
-                  setRecoveryPlayerId(event.target.value);
-                  setRecoveryLink("");
-                  setRecoveryError("");
-                }} disabled={recovering}>
-                  <option value="">Choose a player</option>
-                  {snapshot.players.map((player) => <option value={player.id} key={player.id}>{player.name}</option>)}
-                </select>
-              </label>
-              <button className="button button--quiet" type="button" onClick={issueRecovery} disabled={!recoveryPlayerId || recovering}>Issue private recovery link</button>
-              {recoveryLink && <Notice tone="warning"><strong>Private, single-use link</strong><span className="selectable-link">{recoveryLink}</span><button className="text-button" type="button" onClick={() => navigator.clipboard?.writeText(recoveryLink)}>Copy link</button></Notice>}
-              {recoveryError && <Notice tone="error">{recoveryError}</Notice>}
+          {canPause && (
+            <div className="host-tab-panel" role="tabpanel" id={`${tabId}-tools-panel`} aria-labelledby={`${tabId}-tools`} hidden={activeTab !== "tools"}>
+              <div className="tool-buttons">
+                <button className="button button--quiet" type="button" onClick={() => void send("PAUSE_GAME").catch(() => undefined)}>Pause active clock</button>
+              </div>
             </div>
-          </div>
+          )}
         </Panel>
       </aside>
     </div>
@@ -717,6 +708,8 @@ export default function HostApp() {
   const [snapshot, setSnapshot] = useState<NormalizedSnapshot>();
   const [source, setSource] = useState<unknown>();
   const [error, setError] = useState("");
+  const [presentation, setPresentation] = useState<RoomPresentation>();
+  const presentationRef = useRef<RoomPresentation | undefined>(undefined);
   const channelRef = useRef<BroadcastChannel | undefined>(undefined);
   const sourceRef = useRef<unknown>(undefined);
   const snapshotRef = useRef<NormalizedSnapshot | undefined>(undefined);
@@ -737,19 +730,42 @@ export default function HostApp() {
 
   useEffect(() => { photoDataRef.current = boardPhotoData; }, [boardPhotoData]);
 
+  const savePresentation = useCallback((id: string, value: RoomPresentation | undefined) => {
+    presentationRef.current = value;
+    setPresentation(value);
+    try {
+      if (value) sessionStorage.setItem(presentationKey(id), JSON.stringify(value));
+      else sessionStorage.removeItem(presentationKey(id));
+    } catch { /* Keep the current animation in memory. */ }
+  }, []);
+
   const accept = useCallback((value: unknown) => {
     const next = snapshotFrom(value);
     const previous = snapshotRef.current;
     if (previous?.id === next.id && (
       (previous.archived && !next.archived) || next.version < previous.version || next.poolRevision < previous.poolRevision
     )) return;
+    if (previous?.id !== next.id || previous.version !== next.version || next.archived !== previous.archived) {
+      const events = asArray(pick(asRecord(value), "publicEvents", "events")).map(normalizePublicEvent);
+      const stages = getRoomTakeStages(next, events);
+      const current = stages.length ? { version: next.version, stages, index: 0 } : restorePresentation(next);
+      savePresentation(next.id, next.archived ? undefined : current);
+    }
     snapshotRef.current = next;
     setSource(value);
     sourceRef.current = value;
     setSnapshot(next);
     setAuthenticated(true);
     if (next.id) localStorage.setItem(LAST_GAME_KEY, next.id);
-  }, []);
+  }, [savePresentation]);
+
+  function advancePresentation(skip = false) {
+    const current = presentationRef.current;
+    const game = snapshotRef.current;
+    if (!current || !game) return;
+    const index = current.index + 1;
+    savePresentation(game.id, skip || index >= current.stages.length ? undefined : { ...current, index });
+  }
 
   const load = useCallback(async (id: string) => {
     const requestedFrom = snapshotRef.current?.id;
@@ -779,6 +795,7 @@ export default function HostApp() {
           gameId,
           replacement: true,
           snapshot: { ...asRecord(publicBoardFromResponse(sourceRef.current)), photoData: photoDataRef.current },
+          takeStage: presentationRef.current?.stages[presentationRef.current.index],
         });
       } else if (message.type === "heartbeat-request") {
         channel.postMessage({
@@ -799,11 +816,12 @@ export default function HostApp() {
       gameId,
       replacement: false,
       snapshot: { ...asRecord(publicBoardFromResponse(source)), photoData: boardPhotoData },
+      takeStage: presentation?.stages[presentation.index],
     });
     const root = asRecord(source);
     const publicEvents = asArray(pick(root, "publicEvents", "events"));
     if (publicEvents.length) channelRef.current.postMessage({ type: "events", gameId, version: snapshot?.version, events: publicEvents });
-  }, [gameId, source, snapshot?.version, snapshot?.poolRevision, boardPhotoData]);
+  }, [gameId, source, snapshot?.version, snapshot?.poolRevision, boardPhotoData, presentation]);
 
   useEffect(() => {
     if (!snapshot || snapshot.archived || snapshot.phase.toLowerCase() !== "lobby" || !snapshot.id) return;
@@ -859,11 +877,12 @@ export default function HostApp() {
     });
     replacementRef.current = undefined;
     actionRef.current = undefined;
+    savePresentation(currentGameId, undefined);
     setError("");
     accept(result);
   }
 
-  async function recovery(playerId: string): Promise<string> {
+  async function recovery(playerId: string): Promise<RejoinDetails> {
     if (!snapshot?.id) throw new Error("No active game.");
     const response = await apiRequest(`/api/host/games/${encodeURIComponent(snapshot.id)}/players/${encodeURIComponent(playerId)}/recovery-links`, {
       method: "POST",
@@ -871,16 +890,9 @@ export default function HostApp() {
       body: { commandId: commandId() },
     });
     const record = asRecord(response);
-    const direct = text(pick(record, "url", "recoveryUrl", "recoveryLink"));
-    if (direct) return direct;
-    const token = text(pick(record, "token", "recoveryToken"));
-    if (!token) throw new Error("The server did not return a recovery token.");
-    const url = new URL(window.location.href);
-    url.search = "";
-    url.searchParams.set("view", "player");
-    url.searchParams.set("game", snapshot.code);
-    url.hash = new URLSearchParams({ recover: token }).toString();
-    return url.toString();
+    const url = text(pick(record, "recoveryUrl", "url"));
+    if (!url) throw new Error("The server did not return a rejoin link.");
+    return { url, code: text(pick(record, "recoveryCode")) || undefined };
   }
 
   async function exportGame(id = snapshot?.id) {
@@ -901,6 +913,7 @@ export default function HostApp() {
       setAuthenticated(false);
       setSnapshot(undefined);
       setSource(undefined);
+      if (snapshotRef.current) savePresentation(snapshotRef.current.id, undefined);
       snapshotRef.current = undefined;
       sourceRef.current = undefined;
       actionRef.current = undefined;
@@ -932,6 +945,7 @@ export default function HostApp() {
         actions={(
           <>
             {snapshot && <button className="button button--quiet" type="button" onClick={() => window.open(boardUrl, "elephant-room-board")}>Open room board</button>}
+            {snapshot && !snapshot.archived && snapshot.players.length > 0 && <RejoinControl key={`rejoin-${snapshot.id}`} players={snapshot.players} issue={recovery} />}
             {removalAvailable && <RemovePlayerControl key={snapshot.id} snapshot={snapshot} send={send} />}
             {snapshot && <CloseGameControl onConfirm={closeAndOpenNewGame} />}
             <button className="text-button" type="button" onClick={signOut}>Sign out</button>
@@ -948,9 +962,9 @@ export default function HostApp() {
         ) : displaySnapshot.roundDivider ? <HostRoundDivider snapshot={displaySnapshot} send={send} /> : displaySnapshot.phase.toLowerCase() === "lobby" ? (
           <>
             {previousGameId && <button className="text-button host-previous-game" type="button" onClick={() => void exportGame(previousGameId)}>Export previous game history</button>}
-            <HostLobby key={displaySnapshot.id} snapshot={displaySnapshot} onCommand={send} onRecovery={recovery} />
+            <HostLobby key={displaySnapshot.id} snapshot={displaySnapshot} onCommand={send} />
           </>
-        ) : <HostGame key={displaySnapshot.id} snapshot={displaySnapshot} send={send} exportGame={exportGame} onRecovery={recovery} />}
+        ) : <HostGame key={displaySnapshot.id} snapshot={displaySnapshot} send={send} exportGame={exportGame} presentation={presentation} onPresentationStep={advancePresentation} />}
       </Shell>
     </div>
   );

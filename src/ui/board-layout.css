@@ -1,7 +1,63 @@
+.room-board.room-board--with-rejoin {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(0.5rem, 1.2vw, 1.1rem);
+  padding-block-start: clamp(0.85rem, 1.9vw, 2.2rem);
+}
+
+.board-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  width: 100%;
+  max-width: 115rem;
+  margin-inline: auto;
+}
+
+.board-rejoin {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: clamp(0.4rem, 1vw, 0.9rem);
+  margin-inline-start: auto;
+}
+
+.board-rejoin__copy {
+  display: grid;
+  gap: 0.2rem;
+  text-align: end;
+}
+
+.board-rejoin__copy a {
+  color: var(--ink);
+  font-size: clamp(0.85rem, 1.35vw, 1.35rem);
+  font-weight: 750;
+}
+
+.board-rejoin__copy strong {
+  color: var(--muted);
+  font-size: clamp(0.8rem, 1.2vw, 1.2rem);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.08em;
+}
+
+.board-topbar .board-rejoin .qr-frame {
+  width: clamp(4.75rem, 8vw, 9rem);
+  padding: clamp(0.28rem, 0.52vw, 0.55rem);
+  border-radius: 0.55rem;
+}
+
+.room-board.room-board--with-rejoin > :is(.board-live, .board-result, .round-divider--presentation, .archived-game--presentation) {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+}
+
 .room-board .board-live {
   display: grid;
   min-height: calc(100vh - clamp(3rem, 6vw, 7rem));
-  grid-template-rows: auto minmax(0, 1fr) minmax(4.5rem, auto);
+  grid-template-rows: minmax(0, 1fr) minmax(4.5rem, auto);
   gap: clamp(0.9rem, 2vw, 2rem);
   max-width: 115rem;
   margin-inline: auto;
@@ -369,7 +425,7 @@
 
 @media (min-width: 781px) and (max-height: 800px) {
   .room-board .board-live {
-    grid-template-rows: auto minmax(0, 1fr) minmax(2rem, auto);
+    grid-template-rows: minmax(0, 1fr) minmax(2rem, auto);
     gap: 0.7rem;
   }
 

@@ -322,12 +322,23 @@ function PlayerDrawOdds({
   );
 }
 
+export function GiftPhotoButton({ name, onClick }: { name: string; onClick: () => void }) {
+  return (
+    <button className="gift-photo-button" type="button" aria-label={`Add photo of ${name}`} onClick={onClick}>
+      <strong>{name}</strong>
+      <span>Add photo</span>
+    </button>
+  );
+}
+
 export function GiftRows({
   gifts,
   selectable,
   selected,
   onSelect,
   onHolderSelect,
+  giftPhotoId,
+  onGiftPhoto,
   phase,
 }: {
   gifts: GiftView[];
@@ -335,6 +346,8 @@ export function GiftRows({
   selected?: string;
   onSelect?: (gift: GiftView) => void;
   onHolderSelect?: (gift: GiftView) => void;
+  giftPhotoId?: string;
+  onGiftPhoto?: () => void;
   phase?: string;
 }) {
   const visibleGifts = giftsForPhase(gifts, phase);
@@ -369,7 +382,9 @@ export function GiftRows({
         const contents = (
           <>
             <div className="gift-row__name">
-              <strong>{gift.name}</strong>
+              {!selectable && onGiftPhoto && gift.id === giftPhotoId
+                ? <GiftPhotoButton name={gift.name} onClick={onGiftPhoto} />
+                : <strong>{gift.name}</strong>}
               {!unopened && (onHolderSelect && gift.holderId && !selectable
                 ? <button className="row-link" type="button" onClick={() => onHolderSelect(gift)}>{gift.holderName}</button>
                 : <span>{gift.holderName}</span>)}
@@ -465,18 +480,26 @@ export function PlayerRows({
   );
 }
 
-export function QrJoin({ url, code, label = "Join the exchange" }: { url: string; code?: string; label?: string }) {
-  const [dataUrl, setDataUrl] = useState("");
+export function JoinQrImage({ url }: { url: string }) {
+  const [image, setImage] = useState<{ url: string; source: string }>();
   useEffect(() => {
     let cancelled = false;
     QRCode.toDataURL(url, { width: 560, margin: 2, color: { dark: "#17142eff", light: "#ffffffff" }, errorCorrectionLevel: "M" })
-      .then((value) => { if (!cancelled) setDataUrl(value); })
-      .catch(() => { if (!cancelled) setDataUrl(""); });
+      .then((source) => { if (!cancelled) setImage({ url, source }); })
+      .catch(() => { if (!cancelled) setImage(undefined); });
     return () => { cancelled = true; };
   }, [url]);
   return (
+    <div className="qr-frame">
+      {image?.url === url ? <img src={image.source} alt={`QR code for ${url}`} /> : <Busy label="Making QR code…" />}
+    </div>
+  );
+}
+
+export function QrJoin({ url, code, label = "Join the exchange" }: { url: string; code?: string; label?: string }) {
+  return (
     <div className="qr-join">
-      <div className="qr-frame">{dataUrl ? <img src={dataUrl} alt={`QR code for ${url}`} /> : <Busy label="Making QR code…" />}</div>
+      <JoinQrImage url={url} />
       <div className="qr-copy">
         <p className="eyebrow">{label}</p>
         {code && <strong className="join-code">{code}</strong>}

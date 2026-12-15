@@ -4,16 +4,24 @@ import "./board-take-moment.css";
 
 interface TakeStageBase {
   key: string;
-  durationMs: number;
   giftName: string;
 }
 
 export type BoardTakeStage = TakeStageBase & (
-  | { kind: "roll"; hit: boolean; oddsPercent: number }
+  | { kind: "roll"; oddsPercent: number }
+  | { kind: "roll-result" }
   | { kind: "offer"; defenderName: string }
   | { kind: "increase"; beforePercent: number; afterPercent: number }
-  | { kind: "locked"; cause: "take" | "defensive"; holderName: string }
+  | { kind: "odds"; afterPercent: number }
+  | { kind: "locked"; cause: "take" | "defensive" | "cycle" | "pass"; holderName: string }
 );
+
+const lockTitles = {
+  take: "Take lock",
+  defensive: "Defensive lock",
+  cycle: "Cycle lock",
+  pass: "Pass and lock",
+} as const;
 
 export function getRoomTakeStages(snapshot: NormalizedSnapshot, events: readonly PublicEventView[]): BoardTakeStage[] {
   const stages: BoardTakeStage[] = [];
@@ -28,21 +36,23 @@ export function getRoomTakeStages(snapshot: NormalizedSnapshot, events: readonly
     switch (event.type) {
       case "DEFENSE_ROLLED": {
         if (typeof data.hit !== "boolean" || typeof data.probability !== "number" || !Number.isFinite(data.probability)) break;
-        stages.push({ kind: "roll", key, durationMs: 1_150, giftName, hit: data.hit, oddsPercent: data.probability * 100 });
+        stages.push({ kind: "roll", key, giftName, oddsPercent: data.probability * 100 });
+        if (!data.hit) stages.push({ kind: "roll-result", key: `${key}:result`, giftName });
         break;
       }
       case "DEFENSIVE_DECISION_OFFERED":
-        stages.push({ kind: "offer", key, durationMs: 1_050, giftName, defenderName: names.get(text(data.defenderId)) ?? "The holder" });
+        stages.push({ kind: "offer", key, giftName, defenderName: names.get(text(data.defenderId)) ?? "The holder" });
         break;
       case "LOCK_ODDS_CHANGED":
         if (data.trigger === "successful-player-take" && event.beforeOdds !== undefined && event.afterOdds !== undefined) {
-          stages.push({ kind: "increase", key, durationMs: 1_150, giftName, beforePercent: event.beforeOdds, afterPercent: event.afterOdds });
+          stages.push({ kind: "increase", key, giftName, beforePercent: event.beforeOdds, afterPercent: event.afterOdds });
+          stages.push({ kind: "odds", key: `${key}:result`, giftName, afterPercent: event.afterOdds });
         }
         break;
       case "GIFT_LOCKED": {
         const cause = data.cause;
-        if (cause === "take" || cause === "defensive") {
-          stages.push({ kind: "locked", key, durationMs: 1_100, giftName, cause, holderName: names.get(text(data.playerId)) ?? "The holder" });
+        if (cause === "take" || cause === "defensive" || cause === "cycle" || cause === "pass") {
+          stages.push({ kind: "locked", key, giftName, cause, holderName: names.get(text(data.playerId)) ?? "The holder" });
         }
         break;
       }
@@ -61,11 +71,16 @@ function StageCopy({ stage }: { stage: BoardTakeStage }) {
       return (
         <>
           <p className="board-take__gift">{stage.giftName}</p>
-          <div className="board-take__roll-copy">
-            <strong className="board-take__title board-take__checking" aria-hidden="true">Checking for a defensive lock</strong>
-            <strong className="board-take__title board-take__roll-result">{stage.hit ? "Defensive lock offered" : "No defensive lock"}</strong>
-          </div>
+          <strong className="board-take__title">Checking for a defensive lock</strong>
           <p className="board-take__detail">{displayPercent(stage.oddsPercent)} defensive lock odds</p>
+        </>
+      );
+    case "roll-result":
+      return (
+        <>
+          <p className="board-take__gift">{stage.giftName}</p>
+          <strong className="board-take__title">No defensive lock</strong>
+          <p className="board-take__detail">The swap goes through.</p>
         </>
       );
     case "offer":
@@ -87,16 +102,25 @@ function StageCopy({ stage }: { stage: BoardTakeStage }) {
           <div className="board-take__numbers">
             <strong className="board-take__title">Lock odds</strong>
             <span className="board-take__increase">+{points} percentage points</span>
-            <strong className="board-take__odds">{displayPercent(stage.afterPercent)}</strong>
           </div>
           <div className="board-take__meter" style={meterStyle} aria-hidden="true"><span /></div>
         </>
       );
     }
+    case "odds":
+      return (
+        <>
+          <p className="board-take__gift">{stage.giftName}</p>
+          <div className="board-take__numbers">
+            <strong className="board-take__title">New lock odds</strong>
+            <strong className="board-take__odds">{displayPercent(stage.afterPercent)}</strong>
+          </div>
+        </>
+      );
     case "locked":
       return (
         <>
-          <strong className="board-take__title">{stage.cause === "take" ? "Take lock" : "Defensive lock"}</strong>
+          <strong className="board-take__title">{lockTitles[stage.cause]}</strong>
           <p className="board-take__detail">{stage.holderName} keeps {stage.giftName}</p>
         </>
       );
@@ -104,7 +128,7 @@ function StageCopy({ stage }: { stage: BoardTakeStage }) {
 }
 
 export function BoardTakeMoment({ stage }: { stage: BoardTakeStage }) {
-  const closed = stage.kind === "locked" || (stage.kind === "roll" && stage.hit);
+  const closed = stage.kind === "locked";
   return (
     <div className={`board-take board-take--${stage.kind}`} role="status" aria-atomic="true" data-room-stage={stage.kind}>
       <span className={`board-take__icon${closed ? " board-take__icon--closed" : ""}`} aria-hidden="true">

@@ -4,7 +4,8 @@ These notes document choices made in the build and changes requested after the o
 
 - **Enrollment:** the console enables play when at least two people have joined. The intended room size is 15–20, and the automated local rehearsal exercises 20 seats.
 - **Names:** preserve trimmed display text, but reject duplicates after Unicode NFKC normalization and full case folding. Pronouns are required free text.
-- **Sessions:** host sessions last one day and player sessions last 14 days. Player recovery links expire after 30 minutes, and a newer link revokes an older unused link for that seat.
+- Host sessions last one day and player sessions last 14 days. A short rejoin code and its link share a single use and a 30-minute expiry. A newer credential revokes an older unused one for that seat.
+- The current holder can add the first photo of an opened ordinary gift. The server checks the holding and photo absence in the same write. Gift photos remain attached to the gift after a swap.
 - **Wrapped gifts:** label the ordinary wrapped slots `Gift 1` through `Gift N` until the host records their revealed names.
 - The host starts Rounds 2 and 3 from their divider screens. The zonk pool opens when the host starts Round 3. In Round 3 the host explicitly clicks **Draw next** whenever no turn is unresolved.
 - **Display precision:** store JavaScript double precision values and round only in projections: lock odds to one decimal percentage point and draw weights to two decimals. Rank weights before rounding.

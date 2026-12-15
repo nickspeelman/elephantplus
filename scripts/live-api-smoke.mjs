@@ -184,23 +184,36 @@ const frozenSetup = await host.request(commandPath, {
 });
 assert(frozenSetup.body.code === "box_assignment_closed", "box assignment cannot change after the roster freezes");
 checks.push("manual box assignment, correction, freeze, and privacy");
-const recoveryIssue = (await host.request(`/api/host/games/${gameId}/players/${players[0].id}/recovery-links`, {
-  json: { commandId: commandId("recover-link") },
-})).body;
-const recoveryToken = new URLSearchParams(new URL(recoveryIssue.recoveryUrl).hash.slice(1)).get("recover");
-assert(recoveryToken && !recoveryIssue.recoveryUrl.includes("?recover="), "recovery token is fragment-only");
+const rejoinSnapshotPath = `/api/player/games/${gameCode}/snapshot`;
+const missingSeat = await new Client().request(rejoinSnapshotPath, { expectStatus: 401 });
+assert(missingSeat.body.code === "rejoin_required", "a frozen room asks a guest with no saved seat to get a rejoin code");
+const savedSeat = (await players[0].client.request(rejoinSnapshotPath)).body;
+assert(savedSeat.snapshot.player.playerId === players[0].id, "a saved session can open the ordinary join URL in a fresh tab");
+const recoveryPath = `/api/host/games/${gameId}/players/${players[0].id}/recovery-links`;
+const recoveryBody = { commandId: commandId("recover-link") };
+const recoveryResults = await Promise.all([
+  host.request(recoveryPath, { json: recoveryBody }),
+  host.request(recoveryPath, { json: recoveryBody }),
+]);
+const [recoveryIssue, recoveryRetry] = recoveryResults.map(({ body }) => body);
+const recoveryUrl = new URL(recoveryIssue.recoveryUrl);
+const recoveryToken = recoveryIssue.recoveryCode.replace("-", "");
+assert(/^[2-9A-HJ-NP-Z]{5}-[2-9A-HJ-NP-Z]{5}$/.test(recoveryIssue.recoveryCode), "host can read out the short code");
+assert(!recoveryUrl.search && recoveryUrl.hash === `#r=${gameCode}.${recoveryToken}`, "short link keeps the credential in one fragment");
+assert(recoveryRetry.recoveryUrl === recoveryIssue.recoveryUrl && recoveryRetry.expiresAt === recoveryIssue.expiresAt, "concurrent issuance returns the same credential and expiry");
 const recovered = new Client();
 const recoveredEnvelope = (await recovered.request("/api/player/recover", {
-  json: { gameCode, token: recoveryToken }, csrf: false,
+  json: { gameCode, recoveryCode: recoveryIssue.recoveryCode.toLowerCase().replace("-", " ") }, csrf: false,
 })).body;
 assert(recoveredEnvelope.snapshot.player.playerId === players[0].id, "recovery restores original seat after freeze");
-await players[0].client.request(`/api/player/games/${gameCode}/snapshot`, { expectStatus: 401 });
+await players[0].client.request(rejoinSnapshotPath, { expectStatus: 401 });
 players[0].client = recovered;
 players[0].envelope = recoveredEnvelope;
 await new Client().request("/api/player/recover", {
   json: { gameCode, token: recoveryToken }, csrf: false, expectStatus: 410,
 });
-checks.push("single-use seat recovery");
+await host.request(recoveryPath, { json: recoveryBody, expectStatus: 410 });
+checks.push("frozen-room rejoin, compact single-use code and link");
 
 for (let index = 0; index < playerNames.length; index += 1) {
   const opening = hostEnvelope.publicBoard.opening;
@@ -376,7 +389,7 @@ async function recoveryTokenFor(id) {
   const result = (await host.request(`/api/host/games/${replacement.id}/players/${id}/recovery-links`, {
     json: { commandId: commandId("removal-recovery") },
   })).body;
-  return new URLSearchParams(new URL(result.recoveryUrl).hash.slice(1)).get("recover");
+  return result.recoveryCode;
 }
 
 const formerGuest = await removalGuest("Rowan");

@@ -243,6 +243,14 @@
 
 .host-name-editor button { justify-self: start; }
 
+.host-presentation { display: grid; gap: 0.6rem; }
+.host-presentation .eyebrow { margin: 0; }
+
+.host-rejoin-details { display: grid; gap: 0.55rem; }
+.host-rejoin-details > strong { font-size: 1.6rem; letter-spacing: 0.08em; }
+.host-rejoin-details > p { margin: 0; }
+.host-rejoin-details > button { justify-self: start; }
+
 .host-decision-workspace,
 .host-targets,
 .host-tab-panel:not([hidden]) {

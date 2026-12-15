@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type Keyboard
 import { ApiError, apiRequest, commandId } from "./api";
 import {
   Busy,
+  GiftPhotoButton,
   GiftRows,
   Notice,
   Panel,
@@ -27,7 +28,7 @@ import {
   normalizeSnapshot,
   pick,
   settlementView,
-  takeRecoveryToken,
+  takeRecoveryInvite,
   text,
   type NormalizedSnapshot,
 } from "./model";
@@ -36,7 +37,7 @@ import { ArchivedGame, RoundDivider } from "./RoundDivider";
 import { usePhotoData, useSnapshotWithPhotos } from "./usePhotos";
 import "./player-layout.css";
 
-const capturedRecoveryToken = typeof window === "undefined" ? undefined : takeRecoveryToken();
+const capturedRecoveryInvite = typeof window === "undefined" ? undefined : takeRecoveryInvite();
 
 export function playerFeedbackOpen(snapshot: NormalizedSnapshot): boolean {
   const privatePlayer = asRecord(pick(snapshot.raw, "player", "self", "private"));
@@ -103,32 +104,44 @@ function JoinCard({
   initialCode,
   onJoined,
   recoveryToken,
+  rejoinRequired,
 }: {
   initialCode: string;
   onJoined: (response: unknown, code: string) => void;
   recoveryToken?: string;
+  rejoinRequired: boolean;
 }) {
   const [code, setCode] = useState(initialCode);
   const [name, setName] = useState("");
   const [pronouns, setPronouns] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [showJoin, setShowJoin] = useState(!recoveryToken);
+  const [mode, setMode] = useState<"join" | "link" | "code">(recoveryToken ? "link" : rejoinRequired ? "code" : "join");
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const currentMode = rejoinRequired && mode === "join" ? "code" : mode;
+  const useLink = currentMode === "link";
+  const token = useLink ? recoveryToken : recoveryCode.trim();
   const joinAttempt = useRef<{ input: string; commandId: string; nonce: string } | undefined>(undefined);
 
-  async function recover() {
-    if (!code.trim() || !recoveryToken) return;
+  function changeMode(nextMode: typeof mode) {
+    setMode(nextMode);
+    setError("");
+  }
+
+  async function recover(event: FormEvent) {
+    event.preventDefault();
+    if (!code.trim() || !token || busy) return;
     setBusy(true);
     setError("");
     try {
       const response = await apiRequest("/api/player/recover", {
         method: "POST",
         role: "player",
-        body: { gameCode: code.trim(), token: recoveryToken },
+        body: { gameCode: code.trim(), token },
       });
       onJoined(response, code.trim());
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "That recovery link could not be used.");
+      setError(reason instanceof Error ? reason.message : "Could not rejoin. Ask the host for a fresh code or link.");
     } finally {
       setBusy(false);
     }
@@ -151,6 +164,7 @@ function JoinCard({
       });
       onJoined(response, code.trim());
     } catch (reason) {
+      if (reason instanceof ApiError && reason.code === "roster_frozen") setMode("code");
       setError(reason instanceof Error ? reason.message : "Could not join this game.");
     } finally {
       setBusy(false);
@@ -159,15 +173,24 @@ function JoinCard({
 
   return (
     <div className="center-card">
-      <Panel title={recoveryToken && !showJoin ? "Resume your seat" : "Join the exchange"} subtitle="Your name and pronouns help the host call on the right person.">
-        {recoveryToken && !showJoin ? (
-          <div className="stack-form">
-            <label><span>Game code</span><input autoCapitalize="characters" value={code} onChange={(event) => setCode(event.target.value)} /></label>
-            <Notice tone="info">This private link can be used once. Tapping below moves your existing seat to this device.</Notice>
-            {error && <Notice tone="error">{error} Ask the host for a fresh link if it expired.</Notice>}
-            <button className="button button--primary button--large" type="button" onClick={recover} disabled={busy || !code.trim()}>{busy ? "Resuming…" : "Resume my seat"}</button>
-            <button className="text-button" type="button" onClick={() => setShowJoin(true)}>Join as a new player instead</button>
-          </div>
+      <Panel
+        title={currentMode === "join" ? "Join the exchange" : "Rejoin the exchange"}
+        subtitle={currentMode === "join" ? "Your name and pronouns help the host call on the right person."
+          : useLink ? "This single-use link restores your existing seat on this device."
+            : rejoinRequired ? "The game has started. Ask the host for a rejoin link or enter the code they give you."
+              : "Enter the rejoin code from the host to get back to your original seat."}
+      >
+        {currentMode !== "join" ? (
+          <form className="stack-form" onSubmit={recover}>
+            <label><span>Game code</span><input required autoCapitalize="characters" value={code} onChange={(event) => setCode(event.target.value)} /></label>
+            {!useLink && (
+              <label><span>Rejoin code</span><input required autoCapitalize="characters" autoComplete="off" spellCheck={false} value={recoveryCode} onChange={(event) => setRecoveryCode(event.target.value)} /></label>
+            )}
+            {error && <Notice tone="error">{error}</Notice>}
+            <button className="button button--primary button--large" type="submit" disabled={busy || !code.trim() || !token}>{busy ? "Rejoining…" : "Rejoin my seat"}</button>
+            {useLink && <button className="text-button" type="button" onClick={() => changeMode("code")} disabled={busy}>Enter a rejoin code instead</button>}
+            {!rejoinRequired && <button className="text-button" type="button" onClick={() => changeMode("join")} disabled={busy}>Join as a new player instead</button>}
+          </form>
         ) : (
           <form className="stack-form" onSubmit={join}>
             <label><span>Game code</span><input required autoCapitalize="characters" value={code} onChange={(event) => setCode(event.target.value)} /></label>
@@ -175,6 +198,7 @@ function JoinCard({
             <label><span>Your pronouns</span><input required placeholder="e.g. they/them" value={pronouns} onChange={(event) => setPronouns(event.target.value)} /></label>
             {error && <Notice tone="error">{error}</Notice>}
             <button className="button button--primary button--large" type="submit" disabled={busy || !code.trim() || !name.trim() || !pronouns.trim()}>{busy ? "Joining…" : "Join game"}</button>
+            <button className="text-button" type="button" onClick={() => changeMode("code")} disabled={busy}>I have a rejoin code</button>
           </form>
         )}
       </Panel>
@@ -209,7 +233,11 @@ function PlayerLobby({ snapshot, onRefresh }: { snapshot: NormalizedSnapshot; on
   );
 }
 
-function OwnStatus({ snapshot }: { snapshot: NormalizedSnapshot }) {
+function OwnStatus({ snapshot, giftPhotoId, onGiftPhoto }: {
+  snapshot: NormalizedSnapshot;
+  giftPhotoId: string;
+  onGiftPhoto: () => void;
+}) {
   const phase = snapshot.phase.toLowerCase();
   const opening = phase === "opening";
   const me = snapshot.players.find((player) => player.id === snapshot.ownPlayerId);
@@ -245,7 +273,9 @@ function OwnStatus({ snapshot }: { snapshot: NormalizedSnapshot }) {
       </div>
       <div className="own-status__gift">
         <p className="eyebrow">Your gift</p>
-        <strong>{ownGift?.name ?? me?.giftName ?? "Waiting for your opening"}</strong>
+        {ownGift && ownGift.id === giftPhotoId
+          ? <GiftPhotoButton name={ownGift.name} onClick={onGiftPhoto} />
+          : <strong>{ownGift?.name ?? me?.giftName ?? "Waiting for your opening"}</strong>}
         {!opening && <span>{ownGift?.state ?? me?.status}</span>}
       </div>
       {round2 && <div className="own-status__tokens"><SwapTokens count={me?.tokens ?? 0} /></div>}
@@ -261,12 +291,16 @@ function DirectoryView({
   search,
   onSearch,
   onNavigate,
+  giftPhotoId,
+  onGiftPhoto,
 }: {
   snapshot: NormalizedSnapshot;
   mode: DirectoryMode;
   search: string;
   onSearch: (value: string) => void;
   onNavigate: (mode: DirectoryMode, search: string) => void;
+  giftPhotoId: string;
+  onGiftPhoto: () => void;
 }) {
   const preferenceKey = `elephant-directory-${snapshot.id}`;
   const [unlockedOnly, setUnlockedOnly] = useState(false);
@@ -304,7 +338,7 @@ function DirectoryView({
           <p className="player-directory__quiet-status" role="status">No gift is shielded.</p>
         )}
         {mode === "gifts"
-          ? <GiftRows gifts={gifts} phase={snapshot.phase} onHolderSelect={followHolder} />
+          ? <GiftRows gifts={gifts} phase={snapshot.phase} onHolderSelect={followHolder} giftPhotoId={giftPhotoId} onGiftPhoto={onGiftPhoto} />
           : <PlayerRows players={players} heldGifts={snapshot.gifts} drawRoster={snapshot.players} ownPlayerId={snapshot.ownPlayerId} phase={snapshot.phase} onGiftSelect={followGift} />}
       </div>
     </Panel>
@@ -458,7 +492,7 @@ function isPlayerSection(value: string | null): value is PlayerSection {
 function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnapshot; onRefresh: () => Promise<void>; onSaved: (value: unknown) => void }) {
   const rawPlayer = asRecord(pick(snapshot.raw, "player", "self", "private"));
   const giftUpload = asRecord(pick(rawPlayer, "giftPhotoUpload", "pendingGiftPhoto"));
-  const giftUploadId = text(pick(giftUpload, "giftId"));
+  const giftUploadId = snapshot.archived ? "" : text(pick(giftUpload, "giftId"));
   const giftUploadName = text(pick(giftUpload, "giftName", "name"));
   const phase = snapshot.phase.toLowerCase();
   const results = phase.includes("reveal") || phase.includes("settlement") || phase.includes("finished");
@@ -468,6 +502,10 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
   const inspectedBoxColors = asArray(pick(rawPlayer, "inspectedBoxColors")).filter((value): value is string => typeof value === "string");
   const revealedBoxContents = asRecord(pick(rawPlayer, "revealedBoxContents"));
   const [skippedGiftPhotoId, setSkippedGiftPhotoId] = useState<string>();
+  const [requestedGiftPhotoId, setRequestedGiftPhotoId] = useState<string>();
+  const giftPhotoPanel = useRef<HTMLDivElement>(null);
+  const showGiftUpload = Boolean(giftUploadId) && (giftUploadId === requestedGiftPhotoId
+    || (phase === "opening" && giftUploadId !== skippedGiftPhotoId));
   const tradingCount = snapshot.players.filter((player) => !/locked|out of/i.test(player.status)).length;
   const pendingCount = snapshot.players.filter((player) => /awaiting|pending/i.test(player.passStatus ?? "")).length;
   const result = settlementView(snapshot);
@@ -504,6 +542,14 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
   function navigateDirectory(mode: DirectoryMode, value: string) {
     setDirectorySearch(mode, value);
     chooseSection(mode);
+  }
+
+  function requestGiftPhoto() {
+    setRequestedGiftPhotoId(giftUploadId);
+    window.requestAnimationFrame(() => {
+      giftPhotoPanel.current?.focus({ preventScroll: true });
+      giftPhotoPanel.current?.scrollIntoView({ block: "nearest" });
+    });
   }
 
   useEffect(() => {
@@ -547,18 +593,23 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
 
   return (
     <div className="player-game">
-      {!gameOver && <OwnStatus snapshot={snapshot} />}
+      {!gameOver && <OwnStatus snapshot={snapshot} giftPhotoId={giftUploadId} onGiftPhoto={requestGiftPhoto} />}
       {inspectedBoxColors.length > 0 && !results && (
         <Notice tone="warning">
           <strong>You inspected {inspectedBoxColors.map((color) => `${color[0]?.toUpperCase()}${color.slice(1)}`).join(" and ")} privately</strong>
           <span>Use what you saw in the physical box. You may tell the truth, bluff, or keep it to yourself—don’t show the contents to the room.</span>
         </Notice>
       )}
-      {giftUploadId && giftUploadId !== skippedGiftPhotoId && phase.includes("opening") && (
-        <Panel title={`Add a photo of ${giftUploadName || "your opened gift"}`} subtitle="You can do this now, choose from your library, or skip. The host can keep moving.">
-          <PhotoControl endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/gifts/${encodeURIComponent(giftUploadId)}/photo`} label="Add gift photo" onSaved={onRefresh} canRemove={false} facing="environment" />
-          <button className="text-button" type="button" onClick={() => setSkippedGiftPhotoId(giftUploadId)}>Skip for now</button>
-        </Panel>
+      {showGiftUpload && (
+        <div className="player-gift-photo-panel" key={giftUploadId} ref={giftPhotoPanel} tabIndex={-1}>
+          <Panel title={`Add a photo of ${giftUploadName || "your opened gift"}`} subtitle="Take a photo or choose one from your library.">
+            <PhotoControl endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/gifts/${encodeURIComponent(giftUploadId)}/photo`} label="Add gift photo" onSaved={onRefresh} canRemove={false} facing="environment" />
+            <button className="text-button" type="button" onClick={() => {
+              setSkippedGiftPhotoId(giftUploadId);
+              setRequestedGiftPhotoId(undefined);
+            }}>Skip for now</button>
+          </Panel>
+        </div>
       )}
       <nav className="player-tabs" aria-label="Player views" role="tablist">
         {sections.map((section, index) => (
@@ -593,6 +644,8 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
             search={directorySearches[activeSection]}
             onSearch={(value) => setDirectorySearch(activeSection, value)}
             onNavigate={navigateDirectory}
+            giftPhotoId={giftUploadId}
+            onGiftPhoto={requestGiftPhoto}
           />
         )}
         {activeSection === "live" && (
@@ -631,7 +684,9 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
                   ) : <p>See your result, then tell the host how the exchange went. Feedback is optional and private from other players.</p>}
                   <div className="game-over-hero__summary">
                     <span>Your final gift</span>
-                    <strong>{ownFinalGift}</strong>
+                    {giftUploadId
+                      ? <GiftPhotoButton name={ownFinalGift} onClick={requestGiftPhoto} />
+                      : <strong>{ownFinalGift}</strong>}
                     <small>{viewerHasZonk ? "You finished holding the zonk." : winnerId === snapshot.ownPlayerId ? "You won the zonk pool." : result.poolMessage}</small>
                   </div>
                   <div className="game-over-hero__links" aria-label="Browse final game details">
@@ -672,11 +727,12 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
 }
 
 export default function PlayerApp() {
-  const initialCode = gameFromSearch();
+  const initialCode = capturedRecoveryInvite?.gameCode || gameFromSearch();
   const [gameCode, setGameCode] = useState(initialCode);
-  const [recoveryToken, setRecoveryToken] = useState(capturedRecoveryToken);
+  const [recoveryToken, setRecoveryToken] = useState(capturedRecoveryInvite?.token);
+  const [rejoinRequired, setRejoinRequired] = useState(false);
   const [snapshot, setSnapshot] = useState<NormalizedSnapshot>();
-  const [loading, setLoading] = useState(Boolean(initialCode) && !capturedRecoveryToken);
+  const [loading, setLoading] = useState(Boolean(initialCode) && !capturedRecoveryInvite);
   const [refreshing, setRefreshing] = useState(false);
   const [lastChecked, setLastChecked] = useState<number>();
   const [error, setError] = useState("");
@@ -711,6 +767,10 @@ export default function PlayerApp() {
         if (reason instanceof ApiError && reason.code === "player_removed") {
           setSeatRemoved(true);
           setSnapshot(undefined);
+        } else if (reason instanceof ApiError && reason.code === "rejoin_required") {
+          setRejoinRequired(true);
+          setSnapshot(undefined);
+          setError("");
         } else if (reason instanceof ApiError && (reason.status === 401 || reason.status === 404)) setSnapshot(undefined);
         else setError(reason instanceof Error ? reason.message : "Refresh failed. Your last view is still shown.");
       })
@@ -734,6 +794,7 @@ export default function PlayerApp() {
 
   function joined(response: unknown, code: string) {
     setRecoveryToken(undefined);
+    setRejoinRequired(false);
     setGameInAddress(code);
     setGameCode(code);
     accept(response, code);
@@ -756,7 +817,7 @@ export default function PlayerApp() {
       actions={snapshot ? <RefreshStatus lastChecked={lastChecked} onRefresh={() => void refresh()} refreshing={refreshing} /> : undefined}
     >
       {error && <Notice tone="error">{error} <button className="text-button" type="button" onClick={() => void refresh()}>Try again</button></Notice>}
-      {!displaySnapshot ? <JoinCard initialCode={gameCode} onJoined={joined} recoveryToken={recoveryToken} /> : displaySnapshot.archived && !playerFeedbackOpen(displaySnapshot) ? (
+      {!displaySnapshot ? <JoinCard initialCode={gameCode} onJoined={joined} recoveryToken={recoveryToken} rejoinRequired={rejoinRequired} /> : displaySnapshot.archived && !playerFeedbackOpen(displaySnapshot) ? (
         <ArchivedGame />
       ) : displaySnapshot.phase.toLowerCase() === "lobby" ? (
         <PlayerLobby snapshot={displaySnapshot} onRefresh={refresh} />

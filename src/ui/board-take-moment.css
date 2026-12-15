@@ -13,7 +13,7 @@
 }
 
 .board-take--offer { --board-take-accent: var(--orange); }
-.board-take--increase { --board-take-accent: var(--mint); }
+.board-take--increase, .board-take--odds { --board-take-accent: var(--mint); }
 .board-take--locked { --board-take-accent: var(--pink-bright); }
 
 .board-take__icon {
@@ -111,20 +111,14 @@
   animation: board-take-grow 525ms ease-out 100ms both;
 }
 
-.board-take__odds { animation: board-take-show 145ms ease-out 585ms both; }
-
-.board-take__roll-copy { display: grid; }
-.board-take__roll-copy > * { grid-area: 1 / 1; }
-.board-take__checking { animation: board-take-hide 125ms ease-out 580ms forwards; }
-.board-take__roll-result { animation: board-take-show 125ms ease-out 645ms both; }
-.board-take--roll .board-take__shackle { animation: board-take-turn 640ms steps(1, end); }
+.board-take__odds { animation: board-take-show 200ms ease-out both; }
+.board-take--roll .board-take__shackle { animation: board-take-turn 700ms steps(1, end) infinite; }
 
 @keyframes board-take-turn {
   0%, 50% { transform: translate(12%, -15%) rotate(24deg); }
   25%, 75% { transform: none; }
 }
 
-@keyframes board-take-hide { to { opacity: 0; } }
 @keyframes board-take-show { from { opacity: 0; } to { opacity: 1; } }
 @keyframes board-take-grow { from { transform: scaleX(var(--board-take-from)); } }
 
@@ -140,9 +134,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .board-take--roll .board-take__shackle,
-  .board-take__roll-result,
   .board-take__odds,
   .board-take__meter > span { animation: none; }
-
-  .board-take__checking { display: none; }
 }

@@ -443,15 +443,19 @@ export function gameFromSearch(search = window.location.search): string {
   return params.get("game")?.trim() ?? params.get("code")?.trim() ?? "";
 }
 
-export function takeRecoveryToken(url = window.location.href): string | undefined {
+export function takeRecoveryInvite(url = window.location.href): { gameCode: string; token: string } | undefined {
   const parsed = new URL(url);
   const params = new URLSearchParams(parsed.hash.replace(/^#/, ""));
-  const token = params.get("recover") ?? params.get("recovery");
-  if (token && typeof window !== "undefined") {
+  const compact = params.get("r")?.match(/^([2-9A-HJ-NP-Z]{6})\.([2-9A-HJ-NP-Z]{10})$/iu);
+  const token = compact?.[2] ?? params.get("recover") ?? params.get("recovery");
+  if (!token) return undefined;
+  const gameCode = compact?.[1]?.toUpperCase() ?? gameFromSearch(parsed.search);
+  if (typeof window !== "undefined") {
     parsed.hash = "";
+    if (compact && gameCode) parsed.searchParams.set("game", gameCode);
     window.history.replaceState(null, "", `${parsed.pathname}${parsed.search}`);
   }
-  return token ?? undefined;
+  return { gameCode, token };
 }
 
 export function formatAge(milliseconds: number): string {

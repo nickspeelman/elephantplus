@@ -1,7 +1,15 @@
+import { giftOfPlayer } from "../engine/state";
+import type { GameState, OrdinaryGiftState } from "../shared/domain";
 import { sanitizeJpeg } from "./jpeg";
 import { HttpError, removedSeatError } from "./types";
 
 export type PhotoKind = "player" | "gift";
+
+export function heldGiftForPhoto(state: GameState, playerId: string): OrdinaryGiftState | undefined {
+  const id = giftOfPlayer(state, playerId);
+  const gift = id ? state.gifts[id] : undefined;
+  return gift?.kind === "ordinary" && gift.revealedAt ? gift : undefined;
+}
 
 interface StoredPhotoRow {
   revision: number;
@@ -140,6 +148,58 @@ export async function removePhoto(
       .run();
   }
   return row.revision;
+}
+
+export async function addGiftPhoto(
+  db: D1Database,
+  gameId: string,
+  giftId: string,
+  playerId: string,
+  source: ArrayBuffer,
+  now: string,
+): Promise<{ revision: number; width: number; height: number }> {
+  const sanitized = sanitizeJpeg(new Uint8Array(source));
+  // Check the persisted holding as part of the write. A swap may commit while the phone uploads.
+  const saved = await db.prepare(
+    `INSERT INTO photos
+       (game_id, kind, subject_id, uploader_player_id, revision, jpeg, width, height, updated_at)
+     SELECT id, 'gift', ?, ?, 1, ?, ?, ?, ? FROM games
+      WHERE id = ? AND archived_at IS NULL
+        AND EXISTS (SELECT 1 FROM players WHERE game_id = games.id AND id = ? AND status <> 'removed')
+        AND EXISTS (
+          SELECT 1 FROM json_each(games.state_json, '$.holderByGift') AS holder
+          JOIN json_each(games.state_json, '$.gifts') AS gift ON gift.key = holder.key
+          WHERE holder.key = ?
+            AND json_extract(holder.value, '$.kind') = 'player'
+            AND json_extract(holder.value, '$.playerId') = ?
+            AND json_extract(gift.value, '$.kind') = 'ordinary'
+            AND json_extract(gift.value, '$.revealedAt') IS NOT NULL
+        )
+     ON CONFLICT(game_id, kind, subject_id) DO UPDATE SET
+       uploader_player_id = excluded.uploader_player_id,
+       revision = photos.revision + 1,
+       jpeg = excluded.jpeg,
+       width = excluded.width,
+       height = excluded.height,
+       updated_at = excluded.updated_at
+     WHERE photos.jpeg IS NULL
+     RETURNING revision`,
+  ).bind(
+    giftId, playerId, sanitized.bytes.buffer, sanitized.width, sanitized.height, now,
+    gameId, playerId, giftId, playerId,
+  ).first<{ revision: number }>();
+
+  if (!saved) {
+    const failure = await photoWriteError(db, gameId, playerId, "The gift photo could not be stored.");
+    if (failure.code !== "photo_unconfirmed") throw failure;
+    const existing = await db.prepare(
+      "SELECT 1 FROM photos WHERE game_id = ? AND kind = 'gift' AND subject_id = ? AND jpeg IS NOT NULL",
+    ).bind(gameId, giftId).first();
+    if (existing) throw new HttpError(409, "This gift already has a photo. Refresh to see it.", "gift_photo_exists");
+    throw new HttpError(403, "You can only add a photo of the opened gift you’re holding. Refresh to check who has it.", "photo_forbidden");
+  }
+
+  return { revision: saved.revision, width: sanitized.width, height: sanitized.height };
 }
 
 export async function readPhoto(

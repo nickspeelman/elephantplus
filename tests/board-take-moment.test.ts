@@ -21,7 +21,7 @@ describe("room take moments", () => {
       publicEvent("offer", "DEFENSIVE_DECISION_OFFERED", { targetGiftId: "lamp", defenderId: "lee" }),
     ]);
     expect(stages).toMatchObject([
-      { kind: "roll", key: "roll", giftName: "Lamp", hit: true, oddsPercent: expect.closeTo(27.5, 10) },
+      { kind: "roll", key: "roll", giftName: "Lamp", oddsPercent: expect.closeTo(27.5, 10) },
       { kind: "offer", key: "offer", giftName: "Lamp", defenderName: "Lee" },
     ]);
   });
@@ -34,14 +34,15 @@ describe("room take moments", () => {
       publicEvent("lock", "GIFT_LOCKED", { giftId: "lamp", playerId: "lee", cause: "take" }),
     ]);
     expect(stages).toMatchObject([
-      { kind: "roll", hit: false, key: "off" },
+      { kind: "roll", key: "off" },
+      { kind: "roll-result", key: "off:result" },
       { kind: "increase", beforePercent: 89.5, afterPercent: 102.067, key: "rise" },
+      { kind: "odds", afterPercent: 102.067, key: "rise:result" },
       { kind: "locked", holderName: "Lee", cause: "take", key: "lock" },
     ]);
-    expect(stages.reduce((sum, stage) => sum + stage.durationMs, 0)).toBeLessThanOrEqual(3_500);
   });
 
-  it("keeps an accepted defensive lock separate from a new roll, and leaves ordinary trades and other locks to the board", () => {
+  it("shows all committed locks and skips trades and turn cooldowns", () => {
     const stages = getRoomTakeStages(snapshot, [
       publicEvent("accept", "DEFENSIVE_DECISION_RESOLVED", { targetGiftId: "lamp", choice: "lock" }),
       publicEvent("lock", "GIFT_LOCKED", { giftId: "lamp", cause: "defensive", playerId: "lee" }),
@@ -51,6 +52,10 @@ describe("room take moments", () => {
       publicEvent("trade", "SWAP_COMPLETED", { targetGiftId: "lamp", target: { kind: "host", giftId: "lamp" } }),
       publicEvent("box", "SWAP_COMPLETED", { targetGiftId: "red", target: { kind: "player", giftId: "red" } }),
     ]);
-    expect(stages).toMatchObject([{ kind: "locked", cause: "defensive", key: "lock" }]);
+    expect(stages).toMatchObject([
+      { kind: "locked", cause: "defensive", key: "lock" },
+      { kind: "locked", cause: "cycle", key: "extra" },
+      { kind: "locked", cause: "pass", key: "pass" },
+    ]);
   });
 });

@@ -1,6 +1,7 @@
 import type { GameState, TargetPreview } from "../shared/domain";
 import { getHostProjection, getPlayerProjection, getPublicProjection } from "../engine/projections";
 import { giftOfPlayer } from "../engine/state";
+import { heldGiftForPhoto } from "./photos";
 
 function namedPlayer(state: GameState, playerId?: string): string {
   if (!playerId) return "the next player";
@@ -334,12 +335,10 @@ export function playerSnapshot(
   const feedbackOpen = state.settlement?.revealed === true;
   const slots = state.pool.slotsByPlayer[playerId] ?? [];
   const photoRows = extras.photoRevisions as Array<{ kind?: string; subjectId?: string; present?: boolean }>;
-  const openedGift = state.phase === "opening"
-    ? Object.values(state.gifts).find((gift) =>
-      gift.kind === "ordinary"
-      && gift.openedBy === playerId
-      && !photoRows.some((photo) => photo.kind === "gift" && photo.subjectId === gift.id && photo.present),
-    )
+  const heldGift = heldGiftForPhoto(state, playerId);
+  const giftPhotoUpload = heldGift && !photoRows.some((photo) => photo.kind === "gift"
+    && photo.subjectId === heldGift.id && photo.present)
+    ? { giftId: heldGift.id, giftName: heldGift.name }
     : undefined;
   return {
     ...projection,
@@ -357,7 +356,7 @@ export function playerSnapshot(
       ...viewer,
       playerId,
       giftId: giftOfPlayer(state, playerId),
-      giftPhotoUpload: openedGift?.kind === "ordinary" ? { giftId: openedGift.id, giftName: openedGift.name } : undefined,
+      giftPhotoUpload,
       feedbackOpen,
       feedbackSubmitted: extras.feedbackSubmitted,
     },
