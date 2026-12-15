@@ -245,9 +245,10 @@
 
 .host-presentation { display: grid; gap: 0.6rem; }
 .host-presentation .eyebrow { margin: 0; }
+.host-presentation-status { margin: 0; color: var(--muted); }
 
 .host-rejoin-details { display: grid; gap: 0.55rem; }
-.host-rejoin-details > strong { font-size: 1.6rem; letter-spacing: 0.08em; }
+.host-rejoin-details > strong { font-size: 1.6rem; word-spacing: 0.3em; }
 .host-rejoin-details > p { margin: 0; }
 .host-rejoin-details > button { justify-self: start; }
 

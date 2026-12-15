@@ -136,9 +136,9 @@ npm run build
 
 The console always keeps scheduled player, current decision-maker, and next eligible draw separate. Reopening it reloads the stored prompt; committed rolls are never generated in the browser or rerolled on refresh.
 
-The room board shows the full order in Rounds 1 and 2, including token balances and the current shield in Round 2. In Round 3 it shows the players awaiting a draw and their weights. Use the host console to advance each stage of the room’s lock roll, odds change, or lock announcement. **Skip animation** moves directly to the next game action.
+The room board shows the full order in Rounds 1 and 2, including token balances and the current shield in Round 2. In Round 3 it shows the players awaiting a draw and their weights. When initiative resets, the room sees a pass announcement. Click **Begin pass** when ready to draw again. The defensive lock roll reveals itself after two seconds. If it hits, record **Lock** or **Allow swap**. After a swap that changes the odds, the board spins through possible increases for two seconds and shows the actual increase. Click **Show new odds** to reveal the resulting percentage.
 
-If a player closes the tab, have them scan the room QR again. It opens their seat if the browser still has its session. Otherwise, use **Rejoin codes** on the host console, pick their name, and either send the short link or read the 10-character code to them. On their phone, they can enter the code on the rejoin screen. The code and link are two ways to use the same single-use credential.
+If a player closes the tab, have them scan the room QR again. It opens their seat if the browser still has its session. Otherwise, use **Rejoin codes** on the host console, pick their name, and either send the short link or read the three four-letter words to them. On their phone, they can enter the words on the rejoin screen. The words and link are two ways to use the same single-use credential.
 
 A player holding an opened ordinary gift without a photo can tap the gift on their phone to add one. The photo stays with the gift through later swaps.
 
@@ -150,7 +150,7 @@ Use **Close and open new game** and type `New Game` to start another lobby. The 
 
 - Host and player cookies are separate, opaque, HttpOnly sessions; authenticated writes also require CSRF tokens.
 - Rejoin links carry the credential in a URL fragment, which the app removes before redemption. A rejoin credential expires after 30 minutes and restores the existing seat once.
-- Before the public reveal, a Mystery Box recipient inspects the physical box. During setup, only the host can explicitly open the assignment. It is excluded from normal snapshots and the room channel.
+- Before the public reveal, the current Mystery Box holder can see whether it contains the zonk or the good prize in their own player view. During setup, only the host can explicitly open the assignment. The room board and other players never receive the private result.
 - Other players’ pool ballots, timestamps, totals, feedback, credentials, and photo bytes are excluded from public responses and exports.
 - The ledger uses a per-game sequence in addition to millisecond UTC timestamps. A pool edit has its own revision, so it does not invalidate an outstanding host action.
 

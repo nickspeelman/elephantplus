@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BoardTakeMoment, type BoardTakeStage } from "./BoardTakeMoment";
+import { InitiativeResetSplash, type InitiativeResetStage } from "./InitiativeResetSplash";
 import { Avatar, JoinQrImage, Person, QrJoin, SwapTokens, WhiteElephantMark, useJoinUrl } from "./components";
 import {
   asArray,
@@ -35,7 +36,9 @@ const roomEffects = new Set([
   "GIFT_REVEALED", "ROUND_2_SWAP_COMPLETED", "SWAP_COMPLETED", "POOL_CLOSED",
 ]);
 
-type BoardMoment = { kind: "take"; stage: BoardTakeStage } | { kind: "event"; event: PublicEventView };
+type TakeMoment = { kind: "take"; stage: BoardTakeStage; animationEndsAt?: number };
+type PresentedMoment = TakeMoment | InitiativeResetStage;
+type BoardMoment = TakeMoment | { kind: "event"; event: PublicEventView };
 
 function BoardLobby({ snapshot }: { snapshot: NormalizedSnapshot }) {
   const joinUrl = useJoinUrl(snapshot);
@@ -133,7 +136,6 @@ function BoardTurnOrder({ snapshot, shieldHolderId }: { snapshot: NormalizedSnap
               <span className="board-initiative__number" aria-hidden="true">{index + 1}</span>
               <span className="board-initiative__name">{players.get(id)?.name ?? playerName(snapshot, id)}</span>
               {id === shieldHolderId && <span className="board-initiative__shield" role="img" aria-label="Shielded">🛡️</span>}
-              {current && <strong className="board-initiative__current">Scheduled</strong>}
               {showTokens && <SwapTokens count={players.get(id)?.tokens ?? 0} />}
             </li>
           );
@@ -219,9 +221,9 @@ function BoardPlay({ snapshot, moment }: { snapshot: NormalizedSnapshot; moment?
                 )}
               </>
             ) : !rolling && <h1 className="board-live__cue">{idleCue}</h1>}
-            {scheduled && <p className="board-live__scheduled">Scheduled turn <strong>{scheduled.name}</strong></p>}
+            {scheduled && <p className="board-live__scheduled">Current turn <strong>{scheduled.name}</strong></p>}
           </section>
-          {moment?.kind === "take" && <BoardTakeMoment key={moment.stage.key} stage={moment.stage} />}
+          {moment?.kind === "take" && <BoardTakeMoment key={moment.stage.key} stage={moment.stage} animationEndsAt={moment.animationEndsAt} />}
         </div>
         {phase === "round3"
           ? <BoardDraw tradingCount={trading.length} awaitingDraw={awaitingDraw} />
@@ -246,7 +248,7 @@ export default function BoardApp() {
   const [snapshot, setSnapshot] = useState<NormalizedSnapshot>();
   const [eventQueue, setEventQueue] = useState<PublicEventView[]>([]);
   const [currentEvent, setCurrentEvent] = useState<PublicEventView>();
-  const [takeStage, setTakeStage] = useState<BoardTakeStage>();
+  const [presentedMoment, setPresentedMoment] = useState<PresentedMoment>();
   const [lastMessage, setLastMessage] = useState<number>();
   const [clock, setClock] = useState(Date.now());
   const channelRef = useRef<BroadcastChannel | undefined>(undefined);
@@ -288,7 +290,7 @@ export default function BoardApp() {
         archivedVisible.current = next.archived;
         setCurrentEvent(undefined);
         setEventQueue([]);
-        setTakeStage(undefined);
+        setPresentedMoment(undefined);
         setSnapshot(next);
         setLastMessage(Date.now());
         const url = new URL(window.location.href);
@@ -327,7 +329,9 @@ export default function BoardApp() {
           setEventQueue([]);
         }
         promptKey.current = nextPromptKey;
-        setTakeStage((message.takeStage as BoardTakeStage | null | undefined) ?? undefined);
+        const stage = message.takeStage as BoardTakeStage | InitiativeResetStage | null | undefined;
+        const animationEndsAt = typeof message.takeStageEndsAt === "number" ? message.takeStageEndsAt : undefined;
+        setPresentedMoment(stage?.kind === "initiative-reset" ? stage : stage ? { kind: "take", stage, animationEndsAt } : undefined);
         setSnapshot(next);
         setLastMessage(Date.now());
       } else if (message.type === "events") {
@@ -360,10 +364,10 @@ export default function BoardApp() {
   }, [gameId]);
 
   useEffect(() => {
-    if (takeStage || currentEvent || !eventQueue.length || snapshot?.roundDivider || snapshot?.archived) return;
+    if (presentedMoment || currentEvent || !eventQueue.length || snapshot?.roundDivider || snapshot?.archived) return;
     setCurrentEvent(eventQueue[0]);
     setEventQueue((queue) => queue.slice(1));
-  }, [takeStage, currentEvent, eventQueue, snapshot?.roundDivider, snapshot?.archived]);
+  }, [presentedMoment, currentEvent, eventQueue, snapshot?.roundDivider, snapshot?.archived]);
 
   useEffect(() => {
     if (!currentEvent) return;
@@ -386,14 +390,13 @@ export default function BoardApp() {
   const live = !result && !snapshot.archived && !snapshot.roundDivider && !lobby;
   return (
     <div className={`room-board${lobby ? "" : " room-board--with-rejoin"}${reducedMotion ? " reduce-motion" : ""}`}>
-      {!lobby && <BoardTopBar snapshot={snapshot} showPhase={live} />}
+      {!lobby && <BoardTopBar snapshot={snapshot} showPhase={live && presentedMoment?.kind !== "initiative-reset"} />}
       {result ? <BoardResult snapshot={snapshot} />
         : snapshot.archived ? <ArchivedGame presentation />
           : snapshot.roundDivider ? <RoundDivider round={snapshot.roundDivider.nextRound} message={snapshot.roundDivider.message} presentation />
             : lobby ? <BoardLobby snapshot={snapshot} />
-              : <BoardPlay snapshot={snapshot} moment={takeStage
-                ? { kind: "take", stage: takeStage }
-                : currentEvent && { kind: "event", event: currentEvent }} />}
+              : presentedMoment?.kind === "initiative-reset" ? <InitiativeResetSplash pass={presentedMoment.pass} />
+                : <BoardPlay snapshot={snapshot} moment={presentedMoment ?? (currentEvent && { kind: "event", event: currentEvent })} />}
       {!connected && <span className="connection-pill connection-pill--stale" role="status">Showing last known state</span>}
     </div>
   );

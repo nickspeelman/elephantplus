@@ -3,6 +3,7 @@ import type { BoxColor } from "../shared/domain";
 import { ApiError, apiRequest, clearCsrf, commandId, downloadJson } from "./api";
 import { getRoomTakeStages, type BoardTakeStage } from "./BoardTakeMoment";
 import { CloseGameControl } from "./CloseGameControl";
+import type { InitiativeResetStage } from "./InitiativeResetSplash";
 import { RejoinControl, type RejoinDetails } from "./RejoinControl";
 import {
   Busy,
@@ -40,21 +41,19 @@ import "./host-layout.css";
 const LAST_GAME_KEY = "elephant-host-last-game";
 const previousGameKey = (gameId: string) => `elephant-host-previous-game-${gameId}`;
 const presentationKey = (gameId: string) => `elephant-host-presentation-${gameId}`;
+const ROOM_ROLL_DURATION_MS = { roll: 2_000, increase: 2_000 } as const;
+type RoomPresentationStage = BoardTakeStage | InitiativeResetStage;
 
 interface RoomPresentation {
   version: number;
-  stages: BoardTakeStage[];
+  stages: RoomPresentationStage[];
   index: number;
+  stageEndsAt?: number;
 }
 
-const nextStageLabel: Record<BoardTakeStage["kind"], string> = {
-  roll: "Start roll",
-  "roll-result": "Reveal roll",
-  offer: "Reveal roll",
-  increase: "Show odds increase",
-  odds: "Show new odds",
-  locked: "Show lock",
-};
+function stageDeadline(stage: RoomPresentationStage | undefined): number | undefined {
+  if (stage?.kind === "roll" || (stage?.kind === "increase" && stage.increaseRange)) return Date.now() + ROOM_ROLL_DURATION_MS[stage.kind];
+}
 
 function restorePresentation(snapshot: NormalizedSnapshot): RoomPresentation | undefined {
   try {
@@ -409,18 +408,26 @@ function HostActionPanel({ snapshot, send, exportGame, presentation, onPresentat
   const openingGiftSelect = useRef<HTMLSelectElement>(null);
   const lastOpener = useRef<string | undefined>(undefined);
   const phase = snapshot.phase.toLowerCase();
+  const currentStage = presentation?.stages[presentation.index];
+  const nextStage = presentation?.stages[presentation.index + 1];
+  const rolling = currentStage?.kind === "roll";
+  const rollingIncrease = currentStage?.kind === "increase" && presentation?.stageEndsAt !== undefined;
+  const splash = currentStage?.kind === "initiative-reset" ? currentStage : undefined;
+  const stepLabel = splash ? `Begin pass ${splash.pass}` : nextStage?.kind === "initiative-reset" ? `Show pass ${nextStage.pass}`
+    : nextStage?.kind === "odds" ? "Show new odds" : nextStage?.kind === "locked" ? "Show lock" : undefined;
   const pending = snapshot.pendingDefense;
   const decisionId = (pending && text(pick(pending, "defenderId", "playerId", "holderId"))) || snapshot.decisionPlayerId;
   const decision = snapshot.players.find((player) => player.id === decisionId);
   const scheduled = snapshot.players.find((player) => player.id === snapshot.scheduledPlayerId);
   const allows = (type: string) => !snapshot.legalActions.length || snapshot.legalActions.includes(type);
   const resumeOnly = snapshot.legalActions.length === 1 && snapshot.legalActions[0] === "RESUME_GAME";
-  const callOn = resumeOnly ? undefined : decision;
+  const callOn = resumeOnly || rolling ? undefined : decision;
   const openerId = phase === "opening" ? callOn?.id : undefined;
   const spokenName = callOn && `${callOn.name} (${callOn.pronouns}), `;
-  const prompt = spokenName && snapshot.prompt.startsWith(spokenName)
-    ? `${snapshot.prompt.charAt(spokenName.length).toUpperCase()}${snapshot.prompt.slice(spokenName.length + 1)}`
-    : snapshot.prompt;
+  const prompt = rolling ? `Rolling for a defensive lock on ${currentStage.giftName}…`
+    : spokenName && snapshot.prompt.startsWith(spokenName)
+      ? `${snapshot.prompt.charAt(spokenName.length).toUpperCase()}${snapshot.prompt.slice(spokenName.length + 1)}`
+      : snapshot.prompt;
   const giftsById = new Map(snapshot.gifts.map((gift) => [gift.id, gift]));
   const legalTargets = snapshot.legalTargets.map((target) => ({ ...target, photoUrl: giftsById.get(target.id)?.photoUrl ?? target.photoUrl }));
   const visibleTargets = legalTargets.filter((gift) => matchesHostSearch(targetQuery, gift.name, gift.holderName));
@@ -450,32 +457,30 @@ function HostActionPanel({ snapshot, send, exportGame, presentation, onPresentat
   return (
     <Panel className="host-action-panel">
       <header className="host-prompt" aria-live="polite" aria-atomic="true">
-        <p className="eyebrow">{pending ? "Defensive lock" : callOn ? "Call on" : "Up next"}</p>
+        <p className="eyebrow">{rolling || pending ? "Defensive lock" : callOn ? "Call on" : "Up next"}</p>
         {callOn && <Person player={callOn} prominent />}
         <h2>{prompt}</h2>
         {(phase === "opening" || phase === "round2" || phase === "round3") && (
           <dl className="host-turn-context">
-            {scheduled && <div><dt>Scheduled turn</dt><dd>{scheduled.name}</dd></div>}
+            {scheduled && <div><dt>Current turn</dt><dd>{scheduled.name}</dd></div>}
             {phase === "round3" ? (
               <div><dt>Next draw</dt><dd>{snapshot.players.filter((player) => player.passStatus === "awaiting-draw").length} eligible</dd></div>
             ) : snapshot.nextScheduledPlayerId && (
-              <div><dt>Next scheduled</dt><dd>{playerName(snapshot, snapshot.nextScheduledPlayerId)}</dd></div>
+              <div><dt>Next turn</dt><dd>{playerName(snapshot, snapshot.nextScheduledPlayerId)}</dd></div>
             )}
           </dl>
         )}
       </header>
 
       <div className="host-answer">
-        {presentation ? (
+        {rolling ? null : rollingIncrease ? (
+          <p className="host-presentation-status" role="status">Rolling the odds increase…</p>
+        ) : presentation && stepLabel ? (
           <div className="host-presentation">
-            <p className="eyebrow">Room animation · {presentation.index + 1} of {presentation.stages.length}</p>
+            <p className="eyebrow">{splash ? "Room board · Initiative reset" : `Room animation · ${presentation.index + 1} of ${presentation.stages.length}`}</p>
             <div className="decision-buttons">
-              <button className="button button--primary button--large" type="button" onClick={() => onPresentationStep()}>
-                {presentation.stages[presentation.index + 1] ? nextStageLabel[presentation.stages[presentation.index + 1]!.kind] : "Finish animation"}
-              </button>
-              {presentation.index + 1 < presentation.stages.length && (
-                <button className="button button--quiet" type="button" onClick={() => onPresentationStep(true)}>Skip animation</button>
-              )}
+              <button className="button button--primary button--large" type="button" onClick={() => onPresentationStep()}>{stepLabel}</button>
+              {!splash && <button className="button button--quiet" type="button" onClick={() => onPresentationStep(true)}>Skip animation</button>}
             </div>
           </div>
         ) : resumeOnly ? (
@@ -747,8 +752,17 @@ export default function HostApp() {
     )) return;
     if (previous?.id !== next.id || previous.version !== next.version || next.archived !== previous.archived) {
       const events = asArray(pick(asRecord(value), "publicEvents", "events")).map(normalizePublicEvent);
-      const stages = getRoomTakeStages(next, events);
-      const current = stages.length ? { version: next.version, stages, index: 0 } : restorePresentation(next);
+      const stages: RoomPresentationStage[] = getRoomTakeStages(next, events);
+      if (next.phase === "round3" && previous?.id === next.id && previous.round3Cycle
+        && next.round3Cycle && next.round3Cycle > previous.round3Cycle) {
+        stages.push({ kind: "initiative-reset", key: `pass:${next.round3Cycle}`, pass: next.round3Cycle });
+      }
+      const current = stages.length ? {
+        version: next.version,
+        stages,
+        index: 0,
+        stageEndsAt: stageDeadline(stages[0]),
+      } : restorePresentation(next);
       savePresentation(next.id, next.archived ? undefined : current);
     }
     snapshotRef.current = next;
@@ -759,13 +773,31 @@ export default function HostApp() {
     if (next.id) localStorage.setItem(LAST_GAME_KEY, next.id);
   }, [savePresentation]);
 
-  function advancePresentation(skip = false) {
+  const advancePresentation = useCallback((skip = false) => {
     const current = presentationRef.current;
     const game = snapshotRef.current;
     if (!current || !game) return;
-    const index = current.index + 1;
-    savePresentation(game.id, skip || index >= current.stages.length ? undefined : { ...current, index });
-  }
+    const index = skip ? current.stages.findIndex((stage, position) => position > current.index && stage.kind === "initiative-reset") : current.index + 1;
+    savePresentation(game.id, index < 0 || index >= current.stages.length ? undefined : {
+      ...current,
+      index,
+      stageEndsAt: stageDeadline(current.stages[index]),
+    });
+  }, [savePresentation]);
+
+  useEffect(() => {
+    if (!presentation) return;
+    const stage = presentation.stages[presentation.index];
+    if (stage?.kind !== "roll" && (stage?.kind !== "increase" || presentation.stageEndsAt === undefined)) return;
+    const remaining = presentation.stageEndsAt === undefined ? ROOM_ROLL_DURATION_MS[stage.kind] : presentation.stageEndsAt - Date.now();
+    const timer = window.setTimeout(() => {
+      const game = snapshotRef.current;
+      if (presentationRef.current !== presentation || !game) return;
+      if (stage.kind === "roll") advancePresentation();
+      else savePresentation(game.id, { ...presentation, stageEndsAt: undefined });
+    }, Math.max(0, remaining));
+    return () => window.clearTimeout(timer);
+  }, [presentation, advancePresentation, savePresentation]);
 
   const load = useCallback(async (id: string) => {
     const requestedFrom = snapshotRef.current?.id;
@@ -796,6 +828,7 @@ export default function HostApp() {
           replacement: true,
           snapshot: { ...asRecord(publicBoardFromResponse(sourceRef.current)), photoData: photoDataRef.current },
           takeStage: presentationRef.current?.stages[presentationRef.current.index],
+          takeStageEndsAt: presentationRef.current?.stageEndsAt,
         });
       } else if (message.type === "heartbeat-request") {
         channel.postMessage({
@@ -817,6 +850,7 @@ export default function HostApp() {
       replacement: false,
       snapshot: { ...asRecord(publicBoardFromResponse(source)), photoData: boardPhotoData },
       takeStage: presentation?.stages[presentation.index],
+      takeStageEndsAt: presentation?.stageEndsAt,
     });
     const root = asRecord(source);
     const publicEvents = asArray(pick(root, "publicEvents", "events"));

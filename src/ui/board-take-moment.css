@@ -133,6 +133,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .board-take__increase-preview { display: none; }
   .board-take--roll .board-take__shackle,
   .board-take__odds,
   .board-take__meter > span { animation: none; }

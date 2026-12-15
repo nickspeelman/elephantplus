@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { text, type NormalizedSnapshot, type PublicEventView } from "./model";
 import "./board-take-moment.css";
 
@@ -7,14 +7,21 @@ interface TakeStageBase {
   giftName: string;
 }
 
+interface IncreaseRange {
+  min: number;
+  max: number;
+}
+
 export type BoardTakeStage = TakeStageBase & (
   | { kind: "roll"; oddsPercent: number }
   | { kind: "roll-result" }
   | { kind: "offer"; defenderName: string }
-  | { kind: "increase"; beforePercent: number; afterPercent: number }
+  | { kind: "increase"; beforePercent: number; afterPercent: number; defensiveMiss?: true; increasePoints?: number; increaseRange?: IncreaseRange }
   | { kind: "odds"; afterPercent: number }
   | { kind: "locked"; cause: "take" | "defensive" | "cycle" | "pass"; holderName: string }
 );
+
+type TakeIncreaseStage = Extract<BoardTakeStage, { kind: "increase" }>;
 
 const lockTitles = {
   take: "Take lock",
@@ -25,6 +32,7 @@ const lockTitles = {
 
 export function getRoomTakeStages(snapshot: NormalizedSnapshot, events: readonly PublicEventView[]): BoardTakeStage[] {
   const stages: BoardTakeStage[] = [];
+  const missedRolls = new Map<string, BoardTakeStage>();
   const names = new Map(snapshot.players.map(player => [player.id, player.name]));
   const gifts = new Map(snapshot.gifts.map(gift => [gift.id, gift]));
   for (const event of events) {
@@ -37,7 +45,11 @@ export function getRoomTakeStages(snapshot: NormalizedSnapshot, events: readonly
       case "DEFENSE_ROLLED": {
         if (typeof data.hit !== "boolean" || typeof data.probability !== "number" || !Number.isFinite(data.probability)) break;
         stages.push({ kind: "roll", key, giftName, oddsPercent: data.probability * 100 });
-        if (!data.hit) stages.push({ kind: "roll-result", key: `${key}:result`, giftName });
+        if (!data.hit) {
+          const result: BoardTakeStage = { kind: "roll-result", key: `${key}:result`, giftName };
+          stages.push(result);
+          missedRolls.set(giftId, result);
+        }
         break;
       }
       case "DEFENSIVE_DECISION_OFFERED":
@@ -45,7 +57,27 @@ export function getRoomTakeStages(snapshot: NormalizedSnapshot, events: readonly
         break;
       case "LOCK_ODDS_CHANGED":
         if (data.trigger === "successful-player-take" && event.beforeOdds !== undefined && event.afterOdds !== undefined) {
-          stages.push({ kind: "increase", key, giftName, beforePercent: event.beforeOdds, afterPercent: event.afterOdds });
+          const missedRoll = missedRolls.get(giftId);
+          if (missedRoll) {
+            stages.splice(stages.indexOf(missedRoll), 1);
+            missedRolls.delete(giftId);
+          }
+          const increasePoints = typeof data.increase === "number" && Number.isFinite(data.increase)
+            ? data.increase : undefined;
+          const increase = increasePoints ?? event.afterOdds - event.beforeOdds;
+          const sample = data.sample;
+          const scale = typeof sample === "number" && sample >= 0 && sample < 1 ? increase / (0.5 + sample) : 0;
+          const max = 1.5 * scale;
+          stages.push({
+            kind: "increase",
+            key,
+            giftName,
+            beforePercent: event.beforeOdds,
+            afterPercent: event.afterOdds,
+            ...(missedRoll && { defensiveMiss: true }),
+            ...(increasePoints !== undefined && { increasePoints }),
+            ...(scale > 0 && Number.isFinite(max) && { increaseRange: { min: 0.5 * scale, max } }),
+          });
           stages.push({ kind: "odds", key: `${key}:result`, giftName, afterPercent: event.afterOdds });
         }
         break;
@@ -65,7 +97,67 @@ function displayPercent(value: number): string {
   return Math.min(100, Math.max(0, value)).toFixed(1) + "%";
 }
 
-function StageCopy({ stage }: { stage: BoardTakeStage }) {
+const oddsFrameMs = 100;
+const previewFractions = [0.15, 0.79, 0.34, 0.92, 0.52, 0.07, 0.65, 0.41, 0.87, 0.24];
+
+function displayedPreview(range: IncreaseRange, now: number, committedPoints: number): string {
+  const first = Math.ceil(range.min * 10);
+  const last = Math.floor(range.max * 10);
+  if (first > last) return String(range.min);
+  const frame = Math.floor(now / oddsFrameMs) % previewFractions.length;
+  let preview = first + Math.floor(previewFractions[frame]! * (last - first + 1));
+  if (first < last && (preview / 10).toFixed(1) === committedPoints.toFixed(1)) {
+    preview += preview === last ? -1 : 1;
+  }
+  return (preview / 10).toFixed(1);
+}
+
+function IncreaseCopy({ stage, animationEndsAt }: { stage: TakeIncreaseStage; animationEndsAt?: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  const range = stage.increaseRange;
+  const deadline = range && typeof animationEndsAt === "number" && Number.isFinite(animationEndsAt) ? animationEndsAt : undefined;
+  useEffect(() => {
+    if (deadline === undefined) return;
+    const current = Date.now();
+    setNow(current);
+    if (current >= deadline) return;
+    const cycle = window.setInterval(() => setNow(Date.now()), oddsFrameMs);
+    const settle = window.setTimeout(() => {
+      window.clearInterval(cycle);
+      setNow(Math.max(deadline, Date.now()));
+    }, deadline - current);
+    return () => {
+      window.clearInterval(cycle);
+      window.clearTimeout(settle);
+    };
+  }, [deadline]);
+
+  const rolling = range && deadline !== undefined && now < deadline;
+  const increase = stage.increasePoints ?? stage.afterPercent - stage.beforePercent;
+  const meterStyle = {
+    "--board-take-from": Math.min(100, Math.max(0, stage.beforePercent)) / 100,
+    "--board-take-to": Math.min(100, Math.max(0, stage.afterPercent)) / 100,
+  } as CSSProperties;
+  return (
+    <>
+      <p className="board-take__gift">{stage.giftName}</p>
+      {stage.defensiveMiss && <p className="board-take__detail">No defensive lock. The swap goes through.</p>}
+      <div className="board-take__numbers">
+        <strong className="board-take__title">{rolling ? "Rolling the odds increase" : "Lock odds"}</strong>
+        {rolling ? (
+          <span className="board-take__increase board-take__increase-preview" aria-hidden="true" data-room-odds-roll="rolling">
+            +{displayedPreview(range, now, increase)} percentage points
+          </span>
+        ) : (
+          <span className="board-take__increase" data-room-odds-roll="settled">+{increase.toFixed(1)} percentage points</span>
+        )}
+      </div>
+      {!rolling && <div className="board-take__meter" style={meterStyle} aria-hidden="true"><span /></div>}
+    </>
+  );
+}
+
+function StageCopy({ stage, animationEndsAt }: { stage: BoardTakeStage; animationEndsAt?: number }) {
   switch (stage.kind) {
     case "roll":
       return (
@@ -90,23 +182,8 @@ function StageCopy({ stage }: { stage: BoardTakeStage }) {
           <p className="board-take__detail">Lock or allow the swap?</p>
         </>
       );
-    case "increase": {
-      const points = (stage.afterPercent - stage.beforePercent).toFixed(1);
-      const meterStyle = {
-        "--board-take-from": Math.min(100, Math.max(0, stage.beforePercent)) / 100,
-        "--board-take-to": Math.min(100, Math.max(0, stage.afterPercent)) / 100,
-      } as CSSProperties;
-      return (
-        <>
-          <p className="board-take__gift">{stage.giftName}</p>
-          <div className="board-take__numbers">
-            <strong className="board-take__title">Lock odds</strong>
-            <span className="board-take__increase">+{points} percentage points</span>
-          </div>
-          <div className="board-take__meter" style={meterStyle} aria-hidden="true"><span /></div>
-        </>
-      );
-    }
+    case "increase":
+      return <IncreaseCopy stage={stage} animationEndsAt={animationEndsAt} />;
     case "odds":
       return (
         <>
@@ -127,7 +204,7 @@ function StageCopy({ stage }: { stage: BoardTakeStage }) {
   }
 }
 
-export function BoardTakeMoment({ stage }: { stage: BoardTakeStage }) {
+export function BoardTakeMoment({ stage, animationEndsAt }: { stage: BoardTakeStage; animationEndsAt?: number }) {
   const closed = stage.kind === "locked";
   return (
     <div className={`board-take board-take--${stage.kind}`} role="status" aria-atomic="true" data-room-stage={stage.kind}>
@@ -135,7 +212,7 @@ export function BoardTakeMoment({ stage }: { stage: BoardTakeStage }) {
         <span className="board-take__shackle" />
         <span className="board-take__body" />
       </span>
-      <div className="board-take__copy"><StageCopy stage={stage} /></div>
+      <div className="board-take__copy"><StageCopy stage={stage} animationEndsAt={animationEndsAt} /></div>
     </div>
   );
 }

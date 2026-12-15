@@ -60,7 +60,7 @@ export function RejoinControl({ players, issue }: {
         clearDetails();
       }} onCancel={(event) => { if (busy) event.preventDefault(); }}>
         <h2 id={titleId}>Help a player rejoin</h2>
-        <p>Ask them to scan the room QR. If they need to recover their seat, give them a code or send a link.</p>
+        <p>Ask them to scan the room QR. If they need to recover their seat, read the code aloud or send them the link.</p>
         <form className="stack-form" onSubmit={create}>
           <label>
             <span>Player to rejoin</span>

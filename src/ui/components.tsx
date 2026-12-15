@@ -155,7 +155,7 @@ export function PublicOrder({ snapshot }: { snapshot: NormalizedSnapshot }) {
           <li key={`${id}-${index}`} className={current ? "is-current" : complete ? "is-complete" : ""}>
             <span className="initiative-list__marker">{complete ? "✓" : index + 1}</span>
             <span>{playerName(snapshot, id)}</span>
-            {current && <strong>Current scheduled turn</strong>}
+            {current && <strong>Current turn</strong>}
           </li>
         );
       })}
@@ -276,7 +276,7 @@ export function currentDrawOddsPercent(player: PlayerView, players: PlayerView[]
 
 function drawStatusLabel(player: PlayerView): string {
   const status = normalizedDrawStatus(player);
-  if (player.scheduledNow || status === "current-scheduled-turn") return "Current scheduled turn";
+  if (player.scheduledNow || status === "current-scheduled-turn") return "Current turn";
   if (status === "locked" || status === "out-of-draw" || player.status.toLowerCase() === "locked") return "Out of the draw";
   if (playerIsEligibleForDraw(player)) return "Awaiting draw";
   if (status === "already-drawn-this-pass" || status.includes("eligible-again-next-pass") || status.includes("next-pass")) {
@@ -468,7 +468,7 @@ export function PlayerRows({
             {round === "round2" && <SwapTokens count={player.tokens ?? 0} />}
             {round === "round3" && <PlayerDrawOdds player={player} drawRoster={drawRoster} showWeight={showDrawWeight} />}
             {player.decidingNow && <span className="status-chip status-chip--active">Deciding now</span>}
-            {player.scheduledNow && <span className="status-chip">Current scheduled turn</span>}
+            {player.scheduledNow && <span className="status-chip">Current turn</span>}
             {player.poolFavorite && (
               <span className="favorite-badge">{player.tiedPoolFavorite ? "Tied pool favorite" : "Zonk pool favorite"}</span>
             )}

@@ -74,6 +74,31 @@ describe("UI snapshot normalization", () => {
     expect(snapshot).toMatchObject({ id: "g1", phase: "round2", players: [], gifts: [], legalActions: [] });
   });
 
+  it("lists wrapped gifts in numeric order during opening", () => {
+    const wrapped = (number: number) => ({
+      id: `gift-${number}`,
+      name: `Wrapped gift ${number}`,
+      holder: { kind: "wrapped" },
+    });
+    const snapshot = normalizeSnapshot({
+      publicBoard: {
+        phase: "opening",
+        gifts: [
+          wrapped(10),
+          wrapped(4),
+          { id: "opened", name: "Lamp", holder: { kind: "player", playerId: "p1" } },
+          wrapped(2),
+          wrapped(1),
+        ],
+      },
+    });
+
+    expect(snapshot.gifts.filter((gift) => gift.holderKind === "wrapped").map((gift) => gift.name)).toEqual([
+      "Wrapped gift 1", "Wrapped gift 2", "Wrapped gift 4", "Wrapped gift 10",
+    ]);
+    expect(snapshot.gifts.find((gift) => gift.id === "opened")).toMatchObject({ name: "Lamp", holderId: "p1" });
+  });
+
   it("merges public target previews into phone gift rows", () => {
     const snapshot = normalizeSnapshot({
       publicBoard: {

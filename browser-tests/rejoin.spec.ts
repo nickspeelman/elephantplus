@@ -6,11 +6,8 @@ test("ordinary room invites reopen saved seats and support short links or spoken
   await host.getByRole("button", { name: "Sign in", exact: true }).click();
   const createPending = host.waitForResponse((response) => response.url().endsWith("/api/host/games") && response.status() === 201);
   await host.getByRole("button", { name: "Create a game", exact: true }).click();
-  const created = await createPending;
-  const { snapshot } = await created.json();
-  const { id: gameId, joinUrl } = snapshot.game;
-  const apiOrigin = new URL(created.url()).origin;
-  const csrf = (await created.headerValue("x-csrf-token"))!;
+  const { snapshot } = await (await createPending).json();
+  const { joinUrl } = snapshot.game;
   const gameCode = new URL(joinUrl).searchParams.get("game");
   const guest = await browser.newContext({ viewport: { width: 375, height: 670 }, isMobile: true, hasTouch: true });
   const otherGuest = await browser.newContext();
@@ -26,12 +23,22 @@ test("ordinary room invites reopen saved seats and support short links or spoken
   }
 
   async function issue(playerId: string) {
-    const issued = await host.request.post(`${apiOrigin}/api/host/games/${gameId}/players/${playerId}/recovery-links`, {
-      headers: { "X-CSRF-Token": csrf },
-      data: { commandId: `rejoin-browser-${playerId}` },
-    });
+    await host.getByRole("button", { name: "Rejoin codes" }).click();
+    const dialog = host.getByRole("dialog", { name: "Help a player rejoin" });
+    await dialog.getByLabel("Player to rejoin").selectOption(playerId);
+    const pendingIssue = host.waitForResponse((response) => response.url().endsWith(`/${playerId}/recovery-links`));
+    await dialog.getByRole("button", { name: "Create rejoin code" }).click();
+    const issued = await pendingIssue;
     expect(issued.ok(), await issued.text()).toBe(true);
-    return issued.json() as Promise<{ recoveryUrl: string; recoveryCode: string }>;
+    const { recoveryUrl, recoveryCode } = await issued.json() as { recoveryUrl: string; recoveryCode: string };
+    expect(recoveryCode).toMatch(/^[a-z]{4} [a-z]{4} [a-z]{4}$/u);
+    await expect(dialog.getByText(recoveryCode, { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel("Shareable rejoin link")).toHaveValue(recoveryUrl);
+    const link = new URL(recoveryUrl);
+    expect(link.search).toBe("");
+    expect(link.hash).toBe(`#r=${gameCode}.${recoveryCode.replaceAll(" ", "")}`);
+    await dialog.getByRole("button", { name: "Done" }).click();
+    return { recoveryUrl, recoveryCode };
   }
 
   const firstTab = await guest.newPage();
@@ -58,10 +65,11 @@ test("ordinary room invites reopen saved seats and support short links or spoken
   await manual.goto(joinUrl);
   await expect(manual.getByRole("heading", { name: "Rejoin the exchange" })).toBeVisible();
   await expect(manual.getByText(/Ask the host for a rejoin link/)).toBeVisible();
+  await expect(manual.getByText(/three words they give you/)).toBeVisible();
   await expect(manual.getByLabel("Game code")).toHaveValue(gameCode!);
   await expect(manual.getByLabel("Your display name")).toHaveCount(0);
   const firstIssue = await issue(firstId);
-  await manual.getByLabel("Rejoin code").fill(firstIssue.recoveryCode.toLowerCase().replace("-", " "));
+  await manual.getByLabel("Rejoin code").fill(firstIssue.recoveryCode.split(" ").join(" - ").toUpperCase());
   const recovered = manual.waitForResponse((response) => response.url().endsWith("/recover") && response.ok());
   await manual.getByRole("button", { name: "Rejoin my seat" }).click();
   expect((await (await recovered).json()).snapshot.player.playerId).toBe(firstId);

@@ -197,13 +197,16 @@ const recoveryResults = await Promise.all([
 ]);
 const [recoveryIssue, recoveryRetry] = recoveryResults.map(({ body }) => body);
 const recoveryUrl = new URL(recoveryIssue.recoveryUrl);
-const recoveryToken = recoveryIssue.recoveryCode.replace("-", "");
-assert(/^[2-9A-HJ-NP-Z]{5}-[2-9A-HJ-NP-Z]{5}$/.test(recoveryIssue.recoveryCode), "host can read out the short code");
+const recoveryToken = recoveryIssue.recoveryCode.replaceAll(" ", "");
+assert(/^[a-z]{4}( [a-z]{4}){2}$/.test(recoveryIssue.recoveryCode) && new Set(recoveryIssue.recoveryCode.split(" ")).size === 3, "host can read out three distinct four-letter words");
 assert(!recoveryUrl.search && recoveryUrl.hash === `#r=${gameCode}.${recoveryToken}`, "short link keeps the credential in one fragment");
 assert(recoveryRetry.recoveryUrl === recoveryIssue.recoveryUrl && recoveryRetry.expiresAt === recoveryIssue.expiresAt, "concurrent issuance returns the same credential and expiry");
+await host.request(`/api/host/games/${gameId}/players/${players[1].id}/recovery-links`, {
+  json: recoveryBody, expectStatus: 409,
+});
 const recovered = new Client();
 const recoveredEnvelope = (await recovered.request("/api/player/recover", {
-  json: { gameCode, recoveryCode: recoveryIssue.recoveryCode.toLowerCase().replace("-", " ") }, csrf: false,
+  json: { gameCode, recoveryCode: ` ${recoveryIssue.recoveryCode.toUpperCase().replaceAll(" ", " - ")} ` }, csrf: false,
 })).body;
 assert(recoveredEnvelope.snapshot.player.playerId === players[0].id, "recovery restores original seat after freeze");
 await players[0].client.request(rejoinSnapshotPath, { expectStatus: 401 });
@@ -213,7 +216,7 @@ await new Client().request("/api/player/recover", {
   json: { gameCode, token: recoveryToken }, csrf: false, expectStatus: 410,
 });
 await host.request(recoveryPath, { json: recoveryBody, expectStatus: 410 });
-checks.push("frozen-room rejoin, compact single-use code and link");
+checks.push("frozen-room rejoin, three-word code, compact link, and single use");
 
 for (let index = 0; index < playerNames.length; index += 1) {
   const opening = hostEnvelope.publicBoard.opening;
@@ -460,10 +463,47 @@ await removalCommand("DRAW_ROUND_3");
 assert(removalGame.snapshot.host.legalTargets.some(gift => gift.giftId === hostGiftId && gift.slotId === removedHostSlot), "the extra host gift is a legal Round 3 target");
 await removalCommand("ROUND_3_TAKE", { targetGiftId: hostGiftId });
 assert(removalGame.publicBoard.gifts.find(gift => gift.id === hostGiftId)?.holder?.kind === "player", "the exchange moves the extra host gift into play");
+
+await removalCommand("DRAW_ROUND_3");
+const goodBox = removalGame.publicBoard.gifts.find(gift => gift.kind === "box" && gift.color === "red");
+assert(goodBox?.holder?.kind === "host", "the red good-prize box is still on the host table");
+const currentSeats = [remainingFirst, remainingSecond];
+const boxHolder = currentSeats.find(({ id }) => id === removalGame.snapshot.host.decisionPlayerId);
+const otherSeat = currentSeats.find(({ id }) => id !== boxHolder?.id);
+assert(boxHolder && otherSeat, "the Mystery Box check uses the two remaining seats");
+await removalCommand("ROUND_3_TAKE", { targetGiftId: goodBox.id });
+const playerSnapshotPath = `${removalPlayerPath}/snapshot`;
+const isGoodBox = (details) => details?.color === "red" && details?.contents === "good";
+const ownBox = await boxHolder.client.request(playerSnapshotPath);
+assert(isGoodBox(ownBox.body.snapshot.player.currentMysteryBox) && isGoodBox(ownBox.body.snapshot.viewer.currentMysteryBox), "only the current holder receives the assigned content under their authenticated projection");
+assert(ownBox.response.headers.get("cache-control")?.includes("no-store"), "the private Mystery Box snapshot is not cacheable");
+const refreshedBox = await boxHolder.client.request(playerSnapshotPath);
+assert(isGoodBox(refreshedBox.body.snapshot.player.currentMysteryBox), "the holder still sees the private content after refreshing");
+assert(!JSON.stringify(ownBox.body.publicBoard).includes('"good"'), "the room snapshot in the holder response omits the assignment");
+const otherView = await otherSeat.client.request(playerSnapshotPath);
+assert(!otherView.body.snapshot.player.currentMysteryBox && !JSON.stringify(otherView.body).includes('"good"'), "another authenticated player cannot see the private content");
+const hostView = await host.request(`/api/host/games/${replacement.id}/snapshot`);
+assert(!JSON.stringify(hostView.body).includes('"good"'), "the ordinary host snapshot still omits the assignment");
+assert(!JSON.stringify(removalGame.publicEvents).includes('"good"'), "the box transfer's public events omit the private content");
+
+await removalCommand("DRAW_ROUND_3");
+if (removalGame.snapshot.host.decisionPlayerId === boxHolder.id) {
+  await removalCommand("PASS_AND_PLAY");
+  await removalCommand("DRAW_ROUND_3");
+}
+assert(removalGame.snapshot.host.decisionPlayerId === otherSeat.id, "the other seat can take the Mystery Box from its first holder");
+await removalCommand("ROUND_3_TAKE", { targetGiftId: goodBox.id });
+const formerBoxView = await boxHolder.client.request(playerSnapshotPath);
+const newBoxView = await otherSeat.client.request(playerSnapshotPath);
+assert(!formerBoxView.body.snapshot.player.currentMysteryBox && !formerBoxView.body.snapshot.viewer.currentMysteryBox, "the former holder's refreshed response omits the contents");
+assert(isGoodBox(newBoxView.body.snapshot.player.currentMysteryBox), "the private content transfers to the new holder");
+checks.push("holder-only Mystery Box content and privacy after transfer");
+
 for (let action = 0; removalGame.snapshot.game.phase === "round3" && action < 12; action += 1) {
   const legalActions = removalGame.snapshot.host.legalActions;
   if (legalActions.includes("DRAW_ROUND_3")) await removalCommand("DRAW_ROUND_3");
   else if (legalActions.includes("PASS_AND_LOCK")) await removalCommand("PASS_AND_LOCK");
+  else if (legalActions.includes("PASS_AND_PLAY")) await removalCommand("PASS_AND_PLAY");
   else throw new Error(`Unexpected host action after removal: ${JSON.stringify(legalActions)}`);
 }
 assert(removalGame.snapshot.game.phase === "reveal", "the exchange can finish after a player leaves");

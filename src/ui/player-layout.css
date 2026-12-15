@@ -122,6 +122,7 @@
 .player-directory__tools .search-box { flex: 1 1 9rem; min-width: 0; }
 .player-directory__tools .remove-filter { min-height: 2.45rem; }
 .player-directory__quiet-status { margin: 0 0 0.5rem; color: var(--muted); font-size: 0.78rem; }
+.player-box-result-title { margin: 0; font-size: 1.05rem; }
 .player-row__gift-status { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
 
 .player-directory__scroll {

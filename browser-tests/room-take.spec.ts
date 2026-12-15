@@ -1,11 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { BoardTakeStage } from "../src/ui/BoardTakeMoment";
+import type { InitiativeResetStage } from "../src/ui/InitiativeResetSplash";
 
 const gameId = "room-take-rehearsal";
 const timestamp = "2026-12-14T18:00:00.000Z";
 const channelName = `elephant-board-${gameId}`;
 
-function snapshot(version: number, eventCursor: number, decisionPlayerId: string, lampWasTaken = false) {
+function snapshot(version: number, eventCursor: number, decisionPlayerId?: string, lampWasTaken = false) {
   const lampHolder = lampWasTaken ? "maya" : "lee";
   return {
     gameId,
@@ -13,7 +14,7 @@ function snapshot(version: number, eventCursor: number, decisionPlayerId: string
     phase: "round3",
     version,
     eventCursor,
-    scheduledPlayerId: "maya",
+    scheduledPlayerId: decisionPlayerId ? "maya" : undefined,
     decisionPlayerId,
     players: [
       { id: "maya", name: "Maya", pronouns: "she/her", giftId: lampWasTaken ? "lamp" : "puzzle", status: lampWasTaken ? "locked" : "trading" },
@@ -34,7 +35,10 @@ function event(sequence: number, type: string, data: Record<string, unknown>) {
 
 const rollStage = { kind: "roll", key: "roll", giftName: "Lamp", oddsPercent: 98.2 } as const;
 const offerStage = { kind: "offer", key: "offer", giftName: "Lamp", defenderName: "Lee" } as const;
-const increaseStage = { kind: "increase", key: "increase", giftName: "Lamp", beforePercent: 98.2, afterPercent: 100.9 } as const;
+const increaseStage = {
+  kind: "increase", key: "increase", giftName: "Lamp", beforePercent: 98.2, afterPercent: 100.9,
+  increaseRange: { min: 1, max: 3 },
+} as const;
 const oddsStage = { kind: "odds", key: "odds", giftName: "Lamp", afterPercent: 100.9 } as const;
 const lockStage = { kind: "locked", key: "locked", giftName: "Lamp", holderName: "Maya", cause: "take" } as const;
 
@@ -59,19 +63,19 @@ async function openBoard(page: Page) {
   return apiRequests;
 }
 
-async function publish(page: Page, state: ReturnType<typeof snapshot>, takeStage?: BoardTakeStage) {
-  await page.evaluate(({ name, state, takeStage }) => {
+async function publish(page: Page, state: ReturnType<typeof snapshot>, takeStage?: BoardTakeStage | InitiativeResetStage, takeStageEndsAt?: number) {
+  await page.evaluate(({ name, state, takeStage, takeStageEndsAt }) => {
     const publisher = new BroadcastChannel(name);
-    publisher.postMessage({ type: "snapshot", gameId: state.gameId, snapshot: state, takeStage });
+    publisher.postMessage({ type: "snapshot", gameId: state.gameId, snapshot: state, takeStage, takeStageEndsAt });
     publisher.close();
-  }, { name: channelName, state, takeStage });
+  }, { name: channelName, state, takeStage, takeStageEndsAt });
 }
 
 function stage(page: Page, type: string) {
   return page.getByRole("status").and(page.locator(`[data-room-stage="${type}"]`));
 }
 
-test("the room holds each roll, offer, odds increase and lock until the host advances", async ({ page }) => {
+test("the room follows the host's roll result, odds reveal and lock updates", async ({ page }) => {
   const apiRequests = await openBoard(page);
   const defense = snapshot(21, 104, "lee");
   await publish(page, defense, rollStage);
@@ -80,7 +84,8 @@ test("the room holds each roll, offer, odds increase and lock until the host adv
   await expect(roll).toContainText("Checking for a defensive lock");
   await expect(roll).toContainText("98.2% defensive lock odds");
   await expect(stage(page, "offer")).toHaveCount(0);
-  await page.clock.runFor(12_000);
+  // The host owns the timer, so the room clock alone cannot resolve a roll.
+  await page.clock.runFor(2_000);
   await expect(roll).toBeVisible();
   await expect(stage(page, "offer")).toHaveCount(0);
   await publish(page, defense, offerStage);
@@ -89,9 +94,24 @@ test("the room holds each roll, offer, odds increase and lock until the host adv
   await expect(offer).toContainText("Lock or allow the swap?");
 
   const swapped = snapshot(22, 109, "lee", true);
-  await publish(page, swapped, increaseStage);
+  await publish(page, swapped, increaseStage, await page.evaluate(() => Date.now() + 2_000));
   const increase = stage(page, "increase");
-  await expect(increase).toContainText("+2.7 percentage points");
+  const rolling = increase.locator('[data-room-odds-roll="rolling"]');
+  const settled = increase.locator('[data-room-odds-roll="settled"]');
+  await expect(rolling).toBeVisible();
+  await expect(settled).toHaveCount(0);
+  for (let sample = 0; sample < 3; sample += 1) {
+    await expect(rolling).toHaveText(/^\+\d+\.\d percentage points$/);
+    const points = Number.parseFloat(await rolling.innerText());
+    expect(points).toBeGreaterThanOrEqual(1);
+    expect(points).toBeLessThanOrEqual(3);
+    await page.clock.runFor(500);
+  }
+  await page.clock.runFor(499);
+  await expect(rolling).toBeVisible();
+  await expect(settled).toHaveCount(0);
+  await page.clock.runFor(1);
+  await expect(settled).toHaveText("+2.7 percentage points");
   await expect(increase).not.toContainText("100.0%");
   await expect(increase.locator(".board-take__icon--closed")).toHaveCount(0);
   await expect(stage(page, "locked")).toHaveCount(0);
@@ -107,7 +127,7 @@ test("the room holds each roll, offer, odds increase and lock until the host adv
   await expect(lock).toContainText("Maya keeps Lamp");
   await page.clock.runFor(12_000);
   await expect(lock).toBeVisible();
-  await publish(page, swapped);
+  await publish(page, snapshot(23, 111, "lee", true));
   await expect(lock).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Acting now" }).getByRole("heading", { name: "Lee" })).toBeVisible();
   expect(apiRequests).toEqual([]);
@@ -136,5 +156,25 @@ test("a newer host snapshot interrupts the presentation and rejects late stages"
   await expect(page.locator("[data-room-stage]")).toHaveCount(0);
   await expect(page.locator("html")).not.toHaveAttribute("data-stale-room-stage", "true");
   await expect(page.getByRole("region", { name: "Acting now" }).getByRole("heading", { name: "Jo" })).toBeVisible();
+  expect(apiRequests).toEqual([]);
+});
+
+test("the room keeps the rejoin QR on the new pass splash until the host clears it", async ({ page }) => {
+  const apiRequests = await openBoard(page);
+  const newPass = { ...snapshot(21, 104), round3: { cycle: 2 } };
+  const pass = page.getByRole("heading", { name: "Pass 2", exact: true });
+  const qr = page.getByRole("group", { name: "Rejoin the room" }).getByRole("img", { name: /QR code/ });
+
+  await publish(page, newPass, { kind: "initiative-reset", key: "pass:2", pass: 2 });
+  await expect(pass).toBeVisible();
+  await expect(page.getByText("Everyone still trading can be drawn again.", { exact: true })).toBeVisible();
+  await expect(qr).toBeVisible();
+  await page.clock.runFor(12_000);
+  await expect(pass).toBeVisible();
+
+  await publish(page, newPass);
+  await expect(pass).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Waiting for the next draw", exact: true })).toBeVisible();
+  await expect(qr).toBeVisible();
   expect(apiRequests).toEqual([]);
 });

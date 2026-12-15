@@ -55,20 +55,20 @@ export function playerTurnSummary(snapshot: NormalizedSnapshot, playerId?: strin
     const currentIndex = Math.max(0, snapshot.orderIndex);
     if (snapshot.scheduledPlayerId === player.id || ownIndex === currentIndex) {
       if (opening) return { headline: snapshot.openingCalledPlayerId === player.id ? "It’s your turn to open" : "You’re up next" };
-      return { headline: "Your scheduled turn is active", detail: "Chain decisions do not use another scheduled slot." };
+      return { headline: "Your turn is active", detail: "If a swap passes the decision to another player, your turn stays open until the chain ends." };
     }
-    if (ownIndex < currentIndex) return opening ? { headline: "You’ve opened your gift" } : { headline: "Scheduled turn complete", detail: `You were slot ${ownIndex + 1}.` };
+    if (ownIndex < currentIndex) return opening ? { headline: "You’ve opened your gift" } : { headline: "Your turn is complete", detail: `You were slot ${ownIndex + 1}.` };
     const ahead = ownIndex - currentIndex;
     if (opening) return { headline: `${ahead} ${ahead === 1 ? "player" : "players"} before you` };
     return {
       headline: `${ahead} scheduled ${ahead === 1 ? "call" : "calls"} away`,
-      detail: `You are slot ${ownIndex + 1}. Chain decisions do not use your scheduled slot.`,
+      detail: `You are slot ${ownIndex + 1}. Acting in someone else’s swap chain doesn’t use your turn.`,
     };
   }
   if (phase.includes("round3")) {
     const drawStatus = (player.drawStatus ?? player.passStatus ?? "").toLowerCase();
     if (player.scheduledNow || drawStatus === "current-scheduled-turn") {
-      return { headline: "Your scheduled turn is active", detail: "Your name was drawn for this slot." };
+      return { headline: "Your turn is active", detail: "Your name was drawn for this slot." };
     }
     if (player.status.toLowerCase() === "locked" || drawStatus === "locked" || drawStatus === "out-of-draw") {
       return { headline: "Out of the draw", detail: "Your gift is locked." };
@@ -90,7 +90,7 @@ export function playerTurnSummary(snapshot: NormalizedSnapshot, playerId?: strin
     }
     return { headline: "Waiting for draw status" };
   }
-  return { headline: "No scheduled turn now" };
+  return { headline: "No turn in progress" };
 }
 
 function setGameInAddress(code: string) {
@@ -177,14 +177,17 @@ function JoinCard({
         title={currentMode === "join" ? "Join the exchange" : "Rejoin the exchange"}
         subtitle={currentMode === "join" ? "Your name and pronouns help the host call on the right person."
           : useLink ? "This single-use link restores your existing seat on this device."
-            : rejoinRequired ? "The game has started. Ask the host for a rejoin link or enter the code they give you."
-              : "Enter the rejoin code from the host to get back to your original seat."}
+            : rejoinRequired ? "The game has started. Ask the host for a rejoin link or enter the three words they give you."
+              : "Enter the three words from the host to get back to your original seat."}
       >
         {currentMode !== "join" ? (
           <form className="stack-form" onSubmit={recover}>
             <label><span>Game code</span><input required autoCapitalize="characters" value={code} onChange={(event) => setCode(event.target.value)} /></label>
             {!useLink && (
-              <label><span>Rejoin code</span><input required autoCapitalize="characters" autoComplete="off" spellCheck={false} value={recoveryCode} onChange={(event) => setRecoveryCode(event.target.value)} /></label>
+              <label>
+                <span>Rejoin code</span>
+                <input required placeholder="e.g. desk goat kiwi" autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} value={recoveryCode} onChange={(event) => setRecoveryCode(event.target.value)} />
+              </label>
             )}
             {error && <Notice tone="error">{error}</Notice>}
             <button className="button button--primary button--large" type="submit" disabled={busy || !code.trim() || !token}>{busy ? "Rejoining…" : "Rejoin my seat"}</button>
@@ -255,7 +258,7 @@ function OwnStatus({ snapshot, giftPhotoId, onGiftPhoto }: {
         <p className="eyebrow">{nextOpener ? "Up next" : "Acting now"}</p>
         <Person player={decider ?? nextOpener} prominent={isMyDecision} />
         {isMyDecision && <span className="own-status__instruction">{opening ? "Tell the host which wrapped gift you want to open." : "Tell the host your choice."}</span>}
-        {scheduled && <span className="own-status__scheduled-line">Scheduled turn <b>{scheduled.name}</b></span>}
+        {scheduled && <span className="own-status__scheduled-line">Current turn <b>{scheduled.name}</b></span>}
       </div>
       <div className="own-status__turn">
         <div className="own-status__label">
@@ -263,7 +266,7 @@ function OwnStatus({ snapshot, giftPhotoId, onGiftPhoto }: {
           {turn.detail && (
             <InfoButton
               label="Explain your turn timing"
-              title={snapshot.phase.toLowerCase().includes("round3") ? "How the Round 3 draw works" : "How scheduled turns work"}
+              title={snapshot.phase.toLowerCase().includes("round3") ? "How the Round 3 draw works" : "How turns work"}
             >
               <p>{turn.detail}</p>
             </InfoButton>
@@ -500,6 +503,8 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
   const finished = phase.includes("finished");
   const poolAvailable = phase.includes("round3") || results;
   const inspectedBoxColors = asArray(pick(rawPlayer, "inspectedBoxColors")).filter((value): value is string => typeof value === "string");
+  const currentBoxContents = asRecord(pick(rawPlayer, "currentMysteryBox")).contents;
+  const privateBoxResult = currentBoxContents === "zonk" ? "the zonk" : currentBoxContents === "good" ? "the good prize" : undefined;
   const revealedBoxContents = asRecord(pick(rawPlayer, "revealedBoxContents"));
   const [skippedGiftPhotoId, setSkippedGiftPhotoId] = useState<string>();
   const [requestedGiftPhotoId, setRequestedGiftPhotoId] = useState<string>();
@@ -594,10 +599,16 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
   return (
     <div className="player-game">
       {!gameOver && <OwnStatus snapshot={snapshot} giftPhotoId={giftUploadId} onGiftPhoto={requestGiftPhoto} />}
-      {inspectedBoxColors.length > 0 && !results && (
+      {privateBoxResult && !snapshot.revealed ? (
+        <Notice tone="warning">
+          <h2 className="player-box-result-title">Your Mystery Box contains {privateBoxResult}</h2>
+          <span>Only you can see this before the reveal.</span>
+          <span>You may tell the truth, bluff, or keep it to yourself.</span>
+        </Notice>
+      ) : inspectedBoxColors.length > 0 && !results && (
         <Notice tone="warning">
           <strong>You inspected {inspectedBoxColors.map((color) => `${color[0]?.toUpperCase()}${color.slice(1)}`).join(" and ")} privately</strong>
-          <span>Use what you saw in the physical box. You may tell the truth, bluff, or keep it to yourself—don’t show the contents to the room.</span>
+          <span>You may tell the truth, bluff, or keep what you know to yourself.</span>
         </Notice>
       )}
       {showGiftUpload && (

@@ -243,7 +243,8 @@
 }
 
 .board-initiative__item[aria-current="step"] {
-  background: rgb(255 180 74 / 0.16);
+  background: rgb(255 180 74 / 0.2);
+  box-shadow: inset 3px 0 var(--orange);
 }
 
 .board-initiative__number,
@@ -266,12 +267,6 @@
   width: 0.95em;
   height: 0.95em;
   font-size: 0.85em;
-}
-
-.board-initiative__current {
-  color: var(--orange);
-  font-size: 0.68em;
-  font-weight: 850;
 }
 
 .board-initiative__empty {

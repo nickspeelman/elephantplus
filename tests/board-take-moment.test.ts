@@ -6,7 +6,7 @@ const snapshot = normalizeSnapshot({
   gameId: "game",
   phase: "round3",
   players: [{ id: "lee", name: "Lee", pronouns: "they/them" }],
-  gifts: [{ id: "lamp", name: "Lamp" }, { id: "red", kind: "box", name: "Mystery Box Red" }],
+  gifts: [{ id: "lamp", name: "Lamp" }, { id: "puzzle", name: "Puzzle" }, { id: "red", kind: "box", name: "Mystery Box Red" }],
 });
 
 function publicEvent(id: string, type: string, data: JsonRecord) {
@@ -26,7 +26,7 @@ describe("room take moments", () => {
     ]);
   });
 
-  it("keeps the committed outcome order and preserves exact take odds for display", () => {
+  it("shows the missed defensive roll with the take increase and keeps exact take odds", () => {
     const stages = getRoomTakeStages(snapshot, [
       publicEvent("off", "DEFENSE_ROLLED", { giftId: "lamp", probability: 0.895, hit: false }),
       publicEvent("swap", "SWAP_COMPLETED", { targetGiftId: "lamp" }),
@@ -35,11 +35,55 @@ describe("room take moments", () => {
     ]);
     expect(stages).toMatchObject([
       { kind: "roll", key: "off" },
-      { kind: "roll-result", key: "off:result" },
-      { kind: "increase", beforePercent: 89.5, afterPercent: 102.067, key: "rise" },
+      { kind: "increase", beforePercent: 89.5, afterPercent: 102.067, key: "rise", defensiveMiss: true },
       { kind: "odds", afterPercent: 102.067, key: "rise:result" },
       { kind: "locked", holderName: "Lee", cause: "take", key: "lock" },
     ]);
+  });
+
+  it("keeps a missed roll result when there is no increase for that gift", () => {
+    const stages = getRoomTakeStages(snapshot, [
+      publicEvent("off", "DEFENSE_ROLLED", { giftId: "lamp", probability: 0.2, hit: false }),
+      publicEvent("rise", "LOCK_ODDS_CHANGED", { giftId: "puzzle", before: 10, after: 11, trigger: "successful-player-take" }),
+    ]);
+    expect(stages).toStrictEqual([
+      { kind: "roll", key: "off", giftName: "Lamp", oddsPercent: 20 },
+      { kind: "roll-result", key: "off:result", giftName: "Lamp" },
+      { kind: "increase", key: "rise", giftName: "Puzzle", beforePercent: 10, afterPercent: 11 },
+      { kind: "odds", key: "rise:result", giftName: "Puzzle", afterPercent: 11 },
+    ]);
+  });
+
+  it("shows odds directly after a subsequent decision to allow the swap", () => {
+    const stages = getRoomTakeStages(snapshot, [
+      publicEvent("allow", "DEFENSIVE_DECISION_RESOLVED", { targetGiftId: "lamp", choice: "allow" }),
+      publicEvent("swap", "SWAP_COMPLETED", { targetGiftId: "lamp" }),
+      publicEvent("rise", "LOCK_ODDS_CHANGED", { giftId: "lamp", before: 12, after: 13, trigger: "successful-player-take" }),
+    ]);
+    expect(stages).toStrictEqual([
+      { kind: "increase", key: "rise", giftName: "Lamp", beforePercent: 12, afterPercent: 13 },
+      { kind: "odds", key: "rise:result", giftName: "Lamp", afterPercent: 13 },
+    ]);
+  });
+
+  it("recovers the possible increase range from the committed sample", () => {
+    const stages = getRoomTakeStages(snapshot, [
+      publicEvent("rise", "LOCK_ODDS_CHANGED", {
+        giftId: "lamp", before: 90, after: 100.5, increase: 10.5, sample: 0.375, trigger: "successful-player-take",
+      }),
+    ]);
+    expect(stages[0]).toMatchObject({ kind: "increase", increasePoints: 10.5, increaseRange: { min: 6, max: 18 } });
+    expect(stages[1]).toMatchObject({ kind: "odds", afterPercent: 100.5 });
+  });
+
+  it.each([undefined, NaN, 1, -0.01])("shows settled odds when the recorded sample is %s", (sample) => {
+    const [stage] = getRoomTakeStages(snapshot, [
+      publicEvent("rise", "LOCK_ODDS_CHANGED", {
+        giftId: "lamp", before: 12, after: 13, sample, trigger: "successful-player-take",
+      }),
+    ]);
+    expect(stage).toMatchObject({ kind: "increase", beforePercent: 12, afterPercent: 13 });
+    expect(stage).not.toHaveProperty("increaseRange");
   });
 
   it("shows all committed locks and skips trades and turn cooldowns", () => {

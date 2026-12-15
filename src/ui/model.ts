@@ -75,6 +75,7 @@ export interface NormalizedSnapshot {
   order: string[];
   orderIndex: number;
   openingCalledPlayerId?: string;
+  round3Cycle?: number;
   scheduledPlayerId?: string;
   nextScheduledPlayerId?: string;
   decisionPlayerId?: string;
@@ -302,6 +303,14 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
     return normalized;
   });
   const gifts = giftValues.map(normalizeGift);
+  if (phaseHint === "opening") {
+    gifts.sort((left, right) => {
+      const leftWrapped = left.holderKind === "wrapped";
+      const rightWrapped = right.holderKind === "wrapped";
+      if (leftWrapped && rightWrapped) return left.name.localeCompare(right.name, undefined, { numeric: true });
+      return Number(rightWrapped) - Number(leftWrapped);
+    });
+  }
   const publicDecision = asRecord(pick(round3, "decision", "currentDecision", "pendingDecision"));
   const previewRows = asArray(pick(round3, "legalTargets", "targetPreviews")).length
     ? asArray(pick(round3, "legalTargets", "targetPreviews"))
@@ -407,6 +416,7 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
     order: orderRaw.filter((v): v is string => typeof v === "string"),
     orderIndex: numeric(pick(initiative, "index", "orderIndex", "scheduledIndex"), -1),
     openingCalledPlayerId: text(pick(opening, "calledPlayerId")) || undefined,
+    round3Cycle: numeric(pick(round3, "cycle")) || undefined,
     scheduledPlayerId,
     nextScheduledPlayerId:
       text(pick(initiative, "nextScheduledPlayerId", "nextPlayerId")) || text(pick(state, "nextScheduledPlayerId")) || undefined,
@@ -446,7 +456,7 @@ export function gameFromSearch(search = window.location.search): string {
 export function takeRecoveryInvite(url = window.location.href): { gameCode: string; token: string } | undefined {
   const parsed = new URL(url);
   const params = new URLSearchParams(parsed.hash.replace(/^#/, ""));
-  const compact = params.get("r")?.match(/^([2-9A-HJ-NP-Z]{6})\.([2-9A-HJ-NP-Z]{10})$/iu);
+  const compact = params.get("r")?.match(/^([2-9A-HJ-NP-Z]{6})\.([a-z]{12}|[2-9A-HJ-NP-Z]{10})$/iu);
   const token = compact?.[2] ?? params.get("recover") ?? params.get("recovery");
   if (!token) return undefined;
   const gameCode = compact?.[1]?.toUpperCase() ?? gameFromSearch(parsed.search);

@@ -615,6 +615,46 @@ describe("ELEPHANT+ engine full flow", () => {
     expect(JSON.stringify(getHostProjection(f.state))).not.toContain('"zonk"');
   });
 
+  it("reveals a Mystery Box privately to its current holder before public reveal", () => {
+    const f = fixtureInRound3(3);
+    const [first, second, third] = f.playerIds as [string, string, string];
+    const seatSnapshot = (id: string) => playerSnapshot(f.state, id, f.clock.now(), {
+      photoRevisions: [], feedbackSubmitted: false, joinUrl: "https://example.test/?game=ELPHNT",
+    });
+    const redZonk = { color: "red", contents: "zonk" };
+
+    expect(seatSnapshot(first)).not.toHaveProperty("player.currentMysteryBox");
+    f.context.random = new SequenceRandom([0], 0.5);
+    f.command("DRAW_ROUND_3");
+    f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } });
+    expect(seatSnapshot(first)).toMatchObject({ viewer: { currentMysteryBox: redZonk }, player: { currentMysteryBox: redZonk } });
+    expect(seatSnapshot(first)).not.toHaveProperty("publicBoard.currentMysteryBox");
+    expect(JSON.stringify(seatSnapshot(first).publicBoard)).not.toContain('"zonk"');
+    expect(seatSnapshot(second)).not.toHaveProperty("player.currentMysteryBox");
+    expect(JSON.stringify(getHostProjection(f.state))).not.toContain('"zonk"');
+    expect(JSON.stringify(getPublicProjection(f.state))).not.toContain('"zonk"');
+
+    f.context.random = new SequenceRandom([0], 0.5);
+    f.command("DRAW_ROUND_3");
+    f.command("ROUND_3_TAKE", { target: { kind: "player", playerId: first } });
+    expect(seatSnapshot(second)).toMatchObject({ player: { currentMysteryBox: redZonk } });
+    expect(seatSnapshot(first)).not.toHaveProperty("viewer.currentMysteryBox");
+    expect(seatSnapshot(first)).not.toHaveProperty("player.currentMysteryBox");
+    expect(seatSnapshot(first)).toHaveProperty("player.inspectedBoxColors", ["red"]);
+    expect(seatSnapshot(third)).not.toHaveProperty("player.currentMysteryBox");
+    expect(f.events.every(event => !Object.hasOwn(event.data, "currentMysteryBox"))).toBe(true);
+
+    f.command("PASS_AND_LOCK");
+    f.context.random = new SequenceRandom([0], 0.5);
+    f.command("DRAW_ROUND_3");
+    f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-b" } });
+    expect(f.state.phase).toBe("reveal");
+    expect(seatSnapshot(third)).toHaveProperty("player.currentMysteryBox", { color: "blue", contents: "good" });
+    f.command("REVEAL_BOXES");
+    expect(seatSnapshot(third)).not.toHaveProperty("player.currentMysteryBox");
+    expect(seatSnapshot(first)).toHaveProperty("player.revealedBoxContents", { red: "zonk", blue: "good" });
+  });
+
   it("awards the earliest uninterrupted correct pick after a box enters play", () => {
     const f = fixtureInRound3(3);
     const zonkColor = f.state.boxContents!.red === "zonk" ? "red" : "blue";

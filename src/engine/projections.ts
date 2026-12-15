@@ -191,6 +191,11 @@ export function getPlayerProjection(
 ): Record<string, unknown> {
   const player = state.players[playerId];
   if (!player || player.removedAt) throw new Error("Unknown player.");
+  const giftId = giftOfPlayer(state, playerId);
+  const heldGift = giftId ? state.gifts[giftId] : undefined;
+  const currentMysteryBox = heldGift?.kind === "box" && !state.settlement?.revealed && state.boxContents
+    ? { color: heldGift.color, contents: state.boxContents[heldGift.color] }
+    : undefined;
   const revealedBoxContents: Partial<Record<BoxColor, string>> = {};
   if (state.settlement?.revealed && state.boxContents) {
     revealedBoxContents.red = state.boxContents.red;
@@ -201,7 +206,8 @@ export function getPlayerProjection(
     ...getPublicProjection(state, asOf),
     viewer: {
       playerId,
-      giftId: giftOfPlayer(state, playerId),
+      giftId,
+      ...(currentMysteryBox ? { currentMysteryBox } : {}),
       inspectedBoxColors: [...player.knownBoxes],
       revealedBoxContents,
       poolSlots: ownSlots,

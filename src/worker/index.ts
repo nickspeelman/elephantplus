@@ -39,7 +39,7 @@ import { assertLoginAllowed, clearLoginFailures, loginKey, recordLoginFailure } 
 import { addGiftPhoto, heldGiftForPhoto, readPhoto, removePhoto, storePhoto, type PhotoKind } from "./photos";
 import { savePoolPick } from "./pool";
 import { hostSnapshot, playerSnapshot } from "./projection";
-import { deriveRejoinCode, formatRejoinCode, recoveryCredentialDigest, shortRecoveryUrl } from "./recovery";
+import { deriveCharacterRejoinCode, deriveRejoinCode, formatRejoinCode, recoveryCredentialDigest, shortRecoveryUrl } from "./recovery";
 import type { Env, GameRow, Variables } from "./types";
 import { HttpError, removedSeatError } from "./types";
 
@@ -622,15 +622,28 @@ app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), 
   assertGameActive(row);
   const player = await getPlayer(c.env.DB, row.id, c.req.param("player"));
   if (!player || player.status === "removed") throw new HttpError(404, "Player not found.", "player_not_found");
-  const code = await deriveRejoinCode(row.rng_seed, player.id, commandId);
-  const digest = await recoveryCredentialDigest(row.id, code);
-  const legacyToken = await hmacDigest(row.rng_seed, `recovery:${player.id}:${commandId}`);
-  const legacyDigest = await sha256(legacyToken);
+  const [code, characterCode, legacyToken] = await Promise.all([
+    deriveRejoinCode(row.rng_seed, player.id, commandId),
+    deriveCharacterRejoinCode(row.rng_seed, player.id, commandId),
+    hmacDigest(row.rng_seed, `recovery:${player.id}:${commandId}`),
+  ]);
+  const [digest, characterDigest, legacyDigest] = await Promise.all([
+    recoveryCredentialDigest(row.id, code),
+    recoveryCredentialDigest(row.id, characterCode),
+    sha256(legacyToken),
+  ]);
+  const issuanceEventId = `evt_${row.id}_${commandId}_1`;
   const at = now();
   const findIssuedRecovery = () => c.env.DB.prepare(
     `SELECT token_digest, expires_at, consumed_at, revoked_at FROM recovery_tokens
-      WHERE game_id = ? AND player_id = ? AND token_digest IN (?, ?)`,
-  ).bind(row.id, player.id, digest, legacyDigest).first<{
+      WHERE game_id = ? AND player_id = ? AND (
+        token_digest IN (?, ?)
+        OR (token_digest = ? AND EXISTS (
+          SELECT 1 FROM events WHERE id = ? AND game_id = recovery_tokens.game_id
+            AND type = 'RECOVERY_LINK_ISSUED' AND affected_player_id = recovery_tokens.player_id
+        ))
+      )`,
+  ).bind(row.id, player.id, characterDigest, legacyDigest, digest, issuanceEventId).first<{
     token_digest: string; expires_at: string; consumed_at: string | null; revoked_at: string | null;
   }>();
   let existing = await findIssuedRecovery();
@@ -643,21 +656,24 @@ app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), 
         `UPDATE games SET ledger_sequence = ledger_sequence + 1, last_command_id = ?, updated_at = ?
           WHERE id = ? AND archived_at IS NULL AND ledger_sequence = ?
             AND NOT EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ?)
+            AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?)
             AND EXISTS (SELECT 1 FROM players WHERE game_id = ? AND id = ? AND status <> 'removed')`,
-      ).bind(commandId, at, row.id, row.ledger_sequence, digest, row.id, player.id),
+      ).bind(commandId, at, row.id, row.ledger_sequence, digest, issuanceEventId, row.id, player.id),
       c.env.DB.prepare(
         `UPDATE recovery_tokens SET revoked_at = ?
           WHERE game_id = ? AND player_id = ? AND consumed_at IS NULL AND revoked_at IS NULL
             AND EXISTS (SELECT 1 FROM games WHERE id = ? AND last_command_id = ? AND ledger_sequence = ? AND archived_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?)
             AND NOT EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ?)`,
-      ).bind(at, row.id, player.id, row.id, commandId, nextSequence, digest),
+      ).bind(at, row.id, player.id, row.id, commandId, nextSequence, issuanceEventId, digest),
       c.env.DB.prepare(
         `INSERT INTO recovery_tokens
          (token_digest, game_id, player_id, generation, created_at, expires_at, consumed_at, consumed_by_session_id, revoked_at)
          SELECT ?, ?, ?, ?, ?, ?, NULL, NULL, NULL
            WHERE EXISTS (SELECT 1 FROM games WHERE id = ? AND last_command_id = ? AND ledger_sequence = ? AND archived_at IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?)
              AND NOT EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ?)`,
-      ).bind(digest, row.id, player.id, player.session_generation + 1, at, expiresAt, row.id, commandId, nextSequence, digest),
+      ).bind(digest, row.id, player.id, player.session_generation + 1, at, expiresAt, row.id, commandId, nextSequence, issuanceEventId, digest),
       c.env.DB.prepare(
         `INSERT INTO events
          (id, game_id, sequence, timestamp, type, visibility, command_id, rules_version,
@@ -669,8 +685,8 @@ app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), 
            FROM games WHERE id = ? AND last_command_id = ? AND ledger_sequence = ?
              AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?)`,
       ).bind(
-        `evt_${row.id}_${commandId}_1`, at, commandId, auth.id, player.id, player.id, expiresAt,
-        JSON.stringify([player.id]), row.id, commandId, nextSequence, `evt_${row.id}_${commandId}_1`,
+        issuanceEventId, at, commandId, auth.id, player.id, player.id, expiresAt,
+        JSON.stringify([player.id]), row.id, commandId, nextSequence, issuanceEventId,
       ),
     ];
     const issued = await c.env.DB.batch(statements);
@@ -678,7 +694,11 @@ app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), 
       const current = await getGameById(c.env.DB, row.id);
       if (current?.archived_at) assertGameActive(current);
       existing = await findIssuedRecovery();
-      if (!existing) throw new HttpError(409, "The game changed. Refresh before issuing a rejoin code.", "version_conflict");
+      if (!existing) {
+        const occupied = await c.env.DB.prepare("SELECT 1 FROM recovery_tokens WHERE token_digest = ?").bind(digest).first();
+        if (occupied) throw new HttpError(409, "This rejoin code is already in use. Create a new code.", "rejoin_code_collision");
+        throw new HttpError(409, "The game changed. Refresh before issuing a rejoin code.", "version_conflict");
+      }
       expiresAt = existing.expires_at;
     }
   }
@@ -686,7 +706,8 @@ app.post("/api/host/games/:game/players/:player/recovery-links", requireCsrf(), 
     throw new HttpError(410, "That rejoin code is no longer active. Issue a new one.", "recovery_unavailable");
   }
   if (existing?.token_digest === legacyDigest) return c.json({ recoveryUrl: legacyRecoveryUrl(c.env, row.code, legacyToken), expiresAt });
-  return c.json({ recoveryUrl: shortRecoveryUrl(c.env.PUBLIC_APP_URL, row.code, code), recoveryCode: formatRejoinCode(code), expiresAt });
+  const issuedCode = existing?.token_digest === characterDigest ? characterCode : code;
+  return c.json({ recoveryUrl: shortRecoveryUrl(c.env.PUBLIC_APP_URL, row.code, issuedCode), recoveryCode: formatRejoinCode(issuedCode), expiresAt });
 });
 
 app.get("/api/host/games/:game/export", async (c) => {
