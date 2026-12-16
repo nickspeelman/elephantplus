@@ -337,6 +337,7 @@ textarea { min-height: 7rem; resize: vertical; }
 .result-card p { margin: 0.5rem 0 0; color: var(--muted); }
 .refresh-status { display: flex; min-width: 0; align-items: center; gap: 0.55rem; color: var(--muted); font-size: 0.73rem; font-variant-numeric: tabular-nums; }
 .refresh-status > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.refresh-status__live { color: var(--mint); font-weight: 800; }
 .refresh-button { flex: 0 0 auto; min-height: 1.85rem; padding: 0.16rem 0.52rem; border: 1px solid var(--line); border-radius: 0.45rem; background: transparent; color: var(--ink); cursor: pointer; font-weight: 700; }
 .refresh-button:hover, .refresh-button:focus-visible { border-color: var(--blue); }
 .refresh-button:disabled { opacity: 0.65; cursor: wait; }

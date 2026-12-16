@@ -2,7 +2,7 @@
 
 ELEPHANT+ is a host-led White Elephant game for an in-person room. The host records spoken decisions on a laptop, players use phones for the roster and zonk pool, and a second browser window drives the projector without contacting the game API.
 
-The static React client is deployable to GitHub Pages. A Cloudflare Worker is the sole game authority, and D1 stores the private state, sessions, pool slots, photos, feedback, and ordered event ledger. The rules engine is presentation-independent and uses injected randomness and time in tests.
+The static React client is deployable to GitHub Pages. A Cloudflare Worker is the sole game authority, and D1 stores the private state, sessions, pool slots, photos, feedback, and ordered event ledger. A SQLite-backed Durable Object per game distributes public updates using WebSocket Hibernation. The rules engine uses injected randomness and time in tests.
 
 ## Fresh checkout to first rehearsal
 
@@ -57,6 +57,8 @@ With the local Worker running, `npm run test:api:live` plays and settles a throw
 
 With both local services running, `npm run test:browser` rehearses a game in Chrome with a laptop, 390 px phone viewports, and a separate room window. It uses the same password override. To use Playwright’s bundled Chromium, run `npx playwright install chromium` and set `$env:ELEPHANT_BROWSER='bundled'` before running the test.
 
+Run `node scripts/run-live-rehearsal.mjs` for the 20-client live-delivery checks. The runner starts Vite and a local Worker with a temporary migrated D1 database and Durable Object namespace. Stop any services using ports 5173 and 8787 first or set `ELEPHANT_REHEARSAL_WEB_PORT` and `ELEPHANT_REHEARSAL_API_PORT`.
+
 To verify a downloaded game history offline, run `npm run replay -- path/to/elephant-plus-export.json`. The verifier reconstructs the exchange from the ledger and compares it with the exported result.
 
 The GitHub Pages artifact is written to `dist/`. The room view is intentionally absent from the Worker routes: it receives sanitized snapshots and public events from the host tab over `BroadcastChannel` and makes zero API requests.
@@ -78,6 +80,8 @@ npm run db:migrate:remote
 ```
 
 Migrations are append-only files under `migrations/`. Never point a rehearsal command at `--remote`.
+
+The D1 `0006_live_delivery.sql` migration adds the public revision and favorite cache. Apply it ahead of the Worker that uses it. Wrangler declares `LIVE_ROOMS` in both environments and creates the SQLite class through the `live-room-v1` migration. The local Worker starts the class automatically. The production Worker deployment applies the Durable Object migration.
 
 ## Configure the host password
 
@@ -160,6 +164,6 @@ Use **Close and open new game** and type `New Game` to start another lobby. The 
 
 ## Cloudflare Free budget
 
-Twenty visible phones polling every 15 seconds for two hours make 9,600 timed Worker requests. Each poll uses indexed reads and makes zero D1 writes. The local 20-seat fixture’s data shape gives an estimated 48,000–58,000 rows read over those two hours. A conservative estimate with every pool slot and both kinds of thumbnail populated is about 1 million rows read, plus initial image loads and any manual refreshes. An earlier version of the 20-seat rehearsal gave a conservative estimate of 10,000–12,000 indexed writes across the game, including its ledger and command receipts. The room window adds zero API requests. Local query plans confirm index usage. Check billed rows and peak CPU on the deployed account against the [Workers pricing limits](https://developers.cloudflare.com/workers/platform/pricing/) and [D1 pricing limits](https://developers.cloudflare.com/d1/platform/pricing/).
+Healthy sockets replace timed board polling. A 20-phone party falls back to at most about 9,600 timed snapshots over two hours if the phones stay visible and disconnected throughout. The normal path uses a snapshot at startup or wake, authenticated writes, and a game-scoped broadcast per committed public change. The room window adds zero backend requests. Check deployed request counts, Durable Object duration, and D1 reads and writes against the account’s Free tier limits. [Durable Object pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/), [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/), [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/).
 
 Implementation defaults and their rationale are recorded in [docs/DECISIONS.md](docs/DECISIONS.md). The three handoff files in the repository remain the rules and interface authority.

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { BoardTakeMoment, type BoardTakeStage } from "./BoardTakeMoment";
 import { filterGifts, filterPlayers, giftIsAvailable, GiftStatusControl, PlayerStatusControl, type GiftStatusFilter, type PlayerStatusFilter } from "./DirectoryFilters";
 import { InitiativeResetSplash, type InitiativeResetStage } from "./InitiativeResetSplash";
+import { useLiveDrawWeights, type BoardFrame } from "./liveGame";
 import { Avatar, JoinQrImage, Person, QrJoin, SwapTokens, WhiteElephantMark, useJoinUrl } from "./components";
 import {
   asArray,
@@ -329,7 +330,9 @@ function BoardPlay({ snapshot, moment }: { snapshot: NormalizedSnapshot; moment?
 export default function BoardApp() {
   const [gameId, setGameId] = useState(() => gameFromSearch());
   const [directoryOpen, setDirectoryOpen] = useState(false);
-  const [snapshot, setSnapshot] = useState<NormalizedSnapshot>();
+  const [publicSnapshot, setSnapshot] = useState<NormalizedSnapshot>();
+  const [weightFrame, setWeightFrame] = useState<BoardFrame>();
+  const snapshot = useLiveDrawWeights(publicSnapshot, weightFrame);
   const [eventQueue, setEventQueue] = useState<PublicEventView[]>([]);
   const [currentEvent, setCurrentEvent] = useState<PublicEventView>();
   const [presentedMoment, setPresentedMoment] = useState<PresentedMoment>();
@@ -356,6 +359,14 @@ export default function BoardApp() {
     if (!gameId || typeof BroadcastChannel === "undefined") return;
     const channel = new BroadcastChannel(`elephant-board-${gameId}`);
     channelRef.current = channel;
+    function showSnapshot(next: NormalizedSnapshot) {
+      const board = next.raw;
+      const receivedAt = performance.now();
+      setWeightFrame((previous) => previous && previous.board.gameId === board.gameId
+        && previous.board.asOf === board.asOf && previous.board.version === board.version
+        ? previous : { board, receivedAt });
+      setSnapshot(next);
+    }
     channel.onmessage = (incoming: MessageEvent) => {
       if (gameIdRef.current !== gameId) return;
       const message = asRecord(incoming.data);
@@ -376,7 +387,7 @@ export default function BoardApp() {
         setCurrentEvent(undefined);
         setEventQueue([]);
         setPresentedMoment(undefined);
-        setSnapshot(next);
+        showSnapshot(next);
         setLastMessage(Date.now());
         const url = new URL(window.location.href);
         url.searchParams.set("view", "board");
@@ -419,7 +430,7 @@ export default function BoardApp() {
         if (stage) setDirectoryOpen(false);
         const animationEndsAt = typeof message.takeStageEndsAt === "number" ? message.takeStageEndsAt : undefined;
         setPresentedMoment(stage?.kind === "initiative-reset" ? stage : stage ? { kind: "take", stage, animationEndsAt } : undefined);
-        setSnapshot(next);
+        showSnapshot(next);
         setLastMessage(Date.now());
       } else if (message.type === "events") {
         const current = knownSnapshot.current;

@@ -1,4 +1,5 @@
 import type { EventDraft as EngineEvent, GameState, HostUndoFrame, PlayerState, PoolSlot } from "../shared/domain";
+import { poolFavoritePlayerIds } from "../engine/projections";
 import { reconcileRound2Ledger } from "./reconcile";
 import type { AuthSession, GameRow, PhotoRevision, PlayerRow } from "./types";
 import { HttpError } from "./types";
@@ -58,19 +59,31 @@ interface PoolRow {
 }
 
 export async function hydrateState(db: D1Database, row: GameRow): Promise<GameState> {
-  const state = JSON.parse(row.state_json) as GameState;
-  const picks = await db
-    .prepare(
+  const picks = await poolRows(db, row.id).all<PoolRow>();
+  return stateWithPicks(row, picks.results);
+}
+
+function poolRows(db: D1Database, gameId: string): D1PreparedStatement {
+  return db.prepare(
       `SELECT player_id, slot_index, target_player_id, placed_at, priority_sequence,
               updated_at, revision
          FROM pool_picks WHERE game_id = ? ORDER BY player_id, slot_index`,
-    )
-    .bind(row.id)
-    .all<PoolRow>();
+  ).bind(gameId);
+}
 
+export function gameStateFromRow(row: GameRow): GameState {
+  const state = JSON.parse(row.state_json) as GameState;
+  state.version = row.version;
+  state.pool.revision = row.pool_revision;
+  state.pool.status = row.pool_open ? "open" : ["lobby", "opening", "round2"].includes(state.phase) ? "closed" : "frozen";
+  return state;
+}
+
+function stateWithPicks(row: GameRow, picks: PoolRow[]): GameState {
+  const state = gameStateFromRow(row);
   for (const playerId of state.playerOrder) {
     const count = state.players[playerId]?.poolSlotCount ?? 0;
-    const persistedForPlayer = picks.results.filter((pick) => pick.player_id === playerId);
+    const persistedForPlayer = picks.filter((pick) => pick.player_id === playerId);
     // Pool slots do not exist until the engine creates them.  In particular,
     // hydrating lobby/opening state must not invent an empty player key: that
     // changes the authoritative checkpoint and makes event replay diverge.
@@ -104,25 +117,33 @@ export async function hydrateState(db: D1Database, row: GameRow): Promise<GameSt
   }
   state.pool.nextSequence = Math.max(
     state.pool.nextSequence,
-    ...picks.results.map((pick) => pick.revision + 1),
+    ...picks.map((pick) => pick.revision + 1),
   );
-  state.version = row.version;
-  state.pool.revision = row.pool_revision;
-  state.pool.status = row.pool_open ? "open" : state.phase === "lobby" || state.phase === "opening" || state.phase === "round2" ? "closed" : "frozen";
   return state;
 }
 
+type PhotoRow = { kind: "player" | "gift"; subject_id: string; revision: number; present: number };
+
+function photoRows(db: D1Database, gameId: string): D1PreparedStatement {
+  return db.prepare("SELECT kind, subject_id, revision, jpeg IS NOT NULL AS present FROM photos WHERE game_id = ? ORDER BY kind, subject_id").bind(gameId);
+}
+
+function mapPhotos(rows: PhotoRow[]): PhotoRevision[] {
+  return rows.map(({ kind, subject_id, revision, present }) => ({ kind, subjectId: subject_id, revision, present: Boolean(present) }));
+}
+
 export async function photoRevisions(db: D1Database, gameId: string): Promise<PhotoRevision[]> {
-  const rows = await db
-    .prepare("SELECT kind, subject_id, revision, jpeg IS NOT NULL AS present FROM photos WHERE game_id = ?")
-    .bind(gameId)
-    .all<{ kind: "player" | "gift"; subject_id: string; revision: number; present: number }>();
-  return rows.results.map((row) => ({
-    kind: row.kind,
-    subjectId: row.subject_id,
-    revision: row.revision,
-    present: Boolean(row.present),
-  }));
+  return mapPhotos((await photoRows(db, gameId).all<PhotoRow>()).results);
+}
+
+export async function readGameView(db: D1Database, gameId: string, includePrivatePicks: boolean) {
+  const queries = [db.prepare("SELECT *, CAST(unixepoch('subsec') * 1000 AS INTEGER) AS observed_at_ms FROM games WHERE id = ?").bind(gameId), photoRows(db, gameId)];
+  if (includePrivatePicks) queries.push(poolRows(db, gameId));
+  const [game, photos, picks] = await db.batch(queries);
+  const row = game!.results[0] as (GameRow & { observed_at_ms: number }) | undefined;
+  if (!row) return null;
+  const state = picks ? stateWithPicks(row, picks.results as PoolRow[]) : gameStateFromRow(row);
+  return { row, state, photos: mapPhotos(photos!.results as PhotoRow[]), observedAtMs: row.observed_at_ms };
 }
 
 export async function poolLeaderIds(db: D1Database, gameId: string): Promise<string[]> {
@@ -299,6 +320,7 @@ export interface CommitMainOptions {
   now: string;
   extraStatements?: D1PreparedStatement[];
   undoFrame?: HostUndoFrame;
+  deadline: number;
 }
 
 export async function commitMainMutation(db: D1Database, options: CommitMainOptions): Promise<boolean> {
@@ -324,15 +346,18 @@ export async function commitMainMutation(db: D1Database, options: CommitMainOpti
       .prepare(
         `UPDATE games SET state_json = ?, phase = ?, roster_frozen = ?,
                 version = version + 1, pool_revision = pool_revision + ?,
+                public_revision = public_revision + 1, pool_favorites_json = ?,
                 ledger_sequence = ledger_sequence + ?, pool_open = ?, reveal_public = ?,
                 last_command_id = ?, last_command_fingerprint = ?, host_undo_json = ?, updated_at = ?
-          WHERE id = ? AND version = ? AND ledger_sequence = ?`,
+          WHERE id = ? AND version = ? AND ledger_sequence = ? AND public_revision = ?
+            AND unixepoch('subsec') * 1000 < ?`,
       )
       .bind(
         JSON.stringify(options.state),
         options.state.phase,
         options.state.rosterFrozen ? 1 : 0,
         poolBump,
+        JSON.stringify(poolFavoritePlayerIds(options.state)),
         eventCount,
         poolIsOpen ? 1 : 0,
         options.state.settlement?.revealed ? 1 : 0,
@@ -343,6 +368,8 @@ export async function commitMainMutation(db: D1Database, options: CommitMainOpti
         options.row.id,
         options.row.version,
         options.row.ledger_sequence,
+        options.row.public_revision,
+        options.deadline,
       ),
     ...allEvents.map((event, index) =>
       eventStatement(db, options.row, event, options.commandId, options.fingerprint, options.actor, eventCount, index)),
@@ -582,6 +609,7 @@ export interface ArchiveAndCreateOptions {
   rngSeed: string;
   config: unknown;
   now: string;
+  deadline: number;
 }
 
 /**
@@ -600,8 +628,10 @@ export async function archiveAndCreateGame(
       `UPDATE games
           SET archived_at = ?, replacement_game_id = ?, roster_frozen = 1,
               pool_open = 0, ledger_sequence = ledger_sequence + 1,
+              public_revision = public_revision + 1, pool_favorites_json = '[]',
               last_command_id = ?, last_command_fingerprint = ?, host_undo_json = NULL, updated_at = ?
-        WHERE id = ? AND archived_at IS NULL AND version = ? AND ledger_sequence = ?`,
+        WHERE id = ? AND archived_at IS NULL AND version = ? AND ledger_sequence = ? AND public_revision = ?
+          AND unixepoch('subsec') * 1000 < ?`,
     ).bind(
       input.now,
       newGameId,
@@ -611,6 +641,8 @@ export async function archiveAndCreateGame(
       old.id,
       old.version,
       old.ledger_sequence,
+      old.public_revision,
+      input.deadline,
     ),
     db.prepare(
       `UPDATE recovery_tokens SET revoked_at = ?

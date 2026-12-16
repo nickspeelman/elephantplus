@@ -1,5 +1,5 @@
 import type { BoxColor, GameState, PlayerId, PoolSlot, RoundDividerProjection } from "../shared/domain";
-import { initiativeWeight } from "./math";
+import { initiativeWeightForWait, pauseAdjustedMilliseconds } from "./math";
 import { giftOfPlayer, giftInHostSlot } from "./state";
 
 function publicHolder(state: GameState, giftId: string): Record<string, unknown> {
@@ -68,7 +68,9 @@ export function roundDividerForState(state: GameState): RoundDividerProjection |
   return undefined;
 }
 
-export function getPublicProjection(state: GameState, asOf = new Date().toISOString()): Record<string, unknown> {
+export function getPublicProjection(
+  state: GameState, asOf = new Date().toISOString(), favoritePlayerIds = poolFavoritePlayerIds(state),
+): Record<string, unknown> {
   const round3 = state.round3;
   const currentOdds = round3?.turn?.currentOdds ?? {};
   const eligible = round3?.pending.filter(id => state.players[id]?.status === "trading") ?? [];
@@ -78,9 +80,11 @@ export function getPublicProjection(state: GameState, asOf = new Date().toISOStr
       return { playerId, status: player.status === "locked" ? "out-of-draw" : "not-started" };
     }
     const from = round3.lastDecisionAt[playerId] ?? round3.startedAt;
+    const activeWaitMilliseconds = pauseAdjustedMilliseconds(from, asOf, state.pauses);
     return {
       playerId,
-      weight: initiativeWeight(from, asOf, state.pauses),
+      weight: initiativeWeightForWait(activeWaitMilliseconds),
+      activeWaitMilliseconds,
       passStatus: round3.scheduledPlayerId === playerId
         ? "current-scheduled-turn"
         : eligible.includes(playerId)
@@ -101,7 +105,7 @@ export function getPublicProjection(state: GameState, asOf = new Date().toISOStr
       status: player.status,
       giftId,
       photoRevision: player.photoRevision,
-      poolFavorite: poolFavoritePlayerIds(state).includes(playerId),
+      poolFavorite: favoritePlayerIds.includes(playerId),
     };
   });
   const gifts = Object.values(state.gifts)
@@ -177,7 +181,7 @@ export function getPublicProjection(state: GameState, asOf = new Date().toISOStr
     } : undefined,
     pool: {
       status: state.pool.status,
-      favoritePlayerIds: poolFavoritePlayerIds(state),
+      favoritePlayerIds,
     },
     settlement: publicSettlement,
     asOf,

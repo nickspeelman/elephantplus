@@ -33,21 +33,24 @@ import {
   hydrateState,
   insertNewGame,
   photoRevisions,
+  readGameView,
   recentPublicEvents,
 } from "./db";
 import { engineContext } from "./engine-context";
 import { buildGameExport } from "./export";
 import { assertLoginAllowed, clearLoginFailures, loginKey, recordLoginFailure } from "./login";
+import { connectLive, joinUrl, liveBoard, revokeLiveSession, withLiveCommit } from "./live-public";
 import { addGiftPhoto, heldGiftForPhoto, readPhoto, removePhoto, storePhoto, type PhotoKind } from "./photos";
 import { savePoolPick } from "./pool";
 import { hostSnapshot, playerSnapshot } from "./projection";
 import { deriveCharacterRejoinCode, deriveRejoinCode, formatRejoinCode, recoveryCredentialDigest, shortRecoveryUrl } from "./recovery";
-import type { Env, GameRow, Variables } from "./types";
+import type { Env, GameRow, PhotoRevision, Variables } from "./types";
 import { HttpError, removedSeatError } from "./types";
 import { currentUndoFrame, recordUndoFrame } from "./undo";
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+export { LiveRoom } from "./live-room";
 
 function now(): string {
   return new Date().toISOString();
@@ -74,13 +77,6 @@ async function jsonBody(c: { req: { json<T>(): Promise<T> } }): Promise<Record<s
   } catch {
     throw new HttpError(400, "Send a valid JSON request body.", "invalid_json");
   }
-}
-
-function joinUrl(env: Env, code: string): string {
-  const url = new URL(env.PUBLIC_APP_URL);
-  url.searchParams.set("view", "player");
-  url.searchParams.set("game", code);
-  return url.toString();
 }
 
 function legacyRecoveryUrl(env: Env, code: string, token: string): string {
@@ -113,21 +109,6 @@ function applyArchiveProjection(row: GameRow, snapshot: Record<string, unknown>)
   snapshot.game = game;
   delete snapshot.joinUrl;
 
-  const publicBoard = snapshot.publicBoard && typeof snapshot.publicBoard === "object"
-    ? snapshot.publicBoard as Record<string, unknown>
-    : {};
-  Object.assign(publicBoard, {
-    archived: true,
-    archivedAt: row.archived_at,
-    prompt: "This game has been closed by the host.",
-    decisionPlayerId: undefined,
-    decidingPlayerId: undefined,
-    scheduledPlayerId: undefined,
-    nextScheduledPlayerId: undefined,
-  });
-  delete publicBoard.joinUrl;
-  snapshot.publicBoard = publicBoard;
-
   if (snapshot.host && typeof snapshot.host === "object") {
     Object.assign(snapshot.host as Record<string, unknown>, {
       prompt: "This game has been closed by the host.",
@@ -147,16 +128,19 @@ async function buildHostEnvelope(
   publicEvents: unknown[] = [],
   eventCursor = row.ledger_sequence,
   undoFrame: HostUndoFrame | undefined = currentUndoFrame(row, state),
+  revision = row.public_revision,
+  photos?: PhotoRevision[],
 ) {
   const history = await recentPublicEvents(env.DB, row.id);
   const current = publicEvents.map((event) => {
     const item = event && typeof event === "object" ? event as Record<string, unknown> : {};
     return { ...item, timestamp: item.timestamp ?? at };
   });
+  const revisions = photos ?? await photoRevisions(env.DB, row.id);
   const snapshot = hostSnapshot(state, at, {
     joinUrl: joinUrl(env, state.code),
     recentEvents: [...history, ...current].slice(-20),
-    photoRevisions: await photoRevisions(env.DB, row.id),
+    photoRevisions: revisions,
   });
   applyArchiveProjection(row, snapshot);
   Object.assign(snapshot.host as Record<string, unknown>, {
@@ -164,7 +148,7 @@ async function buildHostEnvelope(
     undoLabel: undoFrame ? `Undo the last ${undoFrame.actionLabel}` : undefined,
   });
   const publicBoard = {
-    ...(snapshot.publicBoard as Record<string, unknown>),
+    ...liveBoard(snapshot.publicBoard as Record<string, unknown>, revision, revisions, row.archived_at),
     eventCursor,
   };
   snapshot.publicBoard = publicBoard;
@@ -187,6 +171,8 @@ async function buildPlayerEnvelope(
   state: GameState,
   playerId: string,
   at: string,
+  revision = row.public_revision,
+  photos?: PhotoRevision[],
 ) {
   if (state.players[playerId]?.removedAt) {
     throw removedSeatError();
@@ -194,13 +180,15 @@ async function buildPlayerEnvelope(
   const feedback = await env.DB.prepare("SELECT 1 AS present FROM feedback WHERE game_id = ? AND player_id = ?")
     .bind(row.id, playerId)
     .first<{ present: number }>();
+  const revisions = photos ?? await photoRevisions(env.DB, row.id);
   const snapshot = playerSnapshot(state, playerId, at, {
-    photoRevisions: await photoRevisions(env.DB, row.id),
+    photoRevisions: revisions,
     feedbackOpen: feedbackIsOpen(row),
     feedbackSubmitted: Boolean(feedback),
     joinUrl: joinUrl(env, state.code),
   });
   applyArchiveProjection(row, snapshot);
+  snapshot.publicBoard = liveBoard(snapshot.publicBoard as Record<string, unknown>, revision, revisions, row.archived_at);
   return { snapshot, publicBoard: snapshot.publicBoard };
 }
 
@@ -336,6 +324,7 @@ app.use("/api/*", async (c, next) => {
     return c.body(null, 204);
   }
   await next();
+  if (c.res.status === 101) return;
   c.header("Access-Control-Allow-Origin", c.env.ALLOWED_ORIGIN);
   c.header("Access-Control-Allow-Credentials", "true");
   c.header("Access-Control-Expose-Headers", "X-CSRF-Token, Content-Disposition, ETag");
@@ -387,7 +376,10 @@ app.post("/api/host/login", async (c) => {
 app.use("/api/host/*", requireRole("host"));
 
 app.post("/api/host/logout", requireCsrf(), async (c) => {
+  const gameId = c.req.query("game");
+  const sessionId = c.get("auth").id;
   await revokeCurrentSession(c);
+  if (gameId) revokeLiveSession(c.env, c.executionCtx, gameId, sessionId);
   return c.json({ signedOut: true });
 });
 
@@ -417,7 +409,7 @@ app.post("/api/host/games", requireCsrf(), async (c) => {
     });
     const publicEvents = publicEventPayload(gameId, commandId, 0, result.events);
     const eventCursor = result.events.length;
-    const publicBoard = { ...(snapshot.publicBoard as Record<string, unknown>), eventCursor };
+    const publicBoard = { ...liveBoard(snapshot.publicBoard as Record<string, unknown>, 0, []), eventCursor };
     snapshot.publicBoard = publicBoard;
     snapshot.eventCursor = eventCursor;
     const response = { snapshot, publicBoard, publicEvents, eventCursor };
@@ -500,7 +492,7 @@ app.post("/api/host/games/:game/close-and-new", requireCsrf(), async (c) => {
     });
     const publicEvents = publicEventPayload(gameId, commandId, 0, result.events);
     const eventCursor = result.events.length;
-    const publicBoard = { ...(snapshot.publicBoard as Record<string, unknown>), eventCursor };
+    const publicBoard = { ...liveBoard(snapshot.publicBoard as Record<string, unknown>, 0, []), eventCursor };
     snapshot.publicBoard = publicBoard;
     snapshot.eventCursor = eventCursor;
     const response = {
@@ -513,7 +505,7 @@ app.post("/api/host/games/:game/close-and-new", requireCsrf(), async (c) => {
       archivedEventCursor: archivedRow.ledger_sequence + 1,
     };
     try {
-      const committed = await archiveAndCreateGame(c.env.DB, {
+      const committed = await withLiveCommit(c.env, c.executionCtx, archivedRow.id, deadline => archiveAndCreateGame(c.env.DB, {
         archivedRow,
         state: result.state,
         events: result.events,
@@ -528,7 +520,8 @@ app.post("/api/host/games/:game/close-and-new", requireCsrf(), async (c) => {
           boxAssignmentMode: "host-manual",
         },
         now: at,
-      });
+        deadline,
+      }));
       if (committed) {
         c.header("X-CSRF-Token", auth.csrfToken);
         return c.json(response, 201);
@@ -559,10 +552,17 @@ app.post("/api/host/games/:game/close-and-new", requireCsrf(), async (c) => {
 
 app.get("/api/host/games/:game/snapshot", async (c) => {
   const row = await resolveGame(c.env.DB, c.req.param("game"));
-  const state = await hydrateState(c.env.DB, row);
-  const response = await buildHostEnvelope(c.env, row, state, now());
+  const view = await readGameView(c.env.DB, row.id, true);
+  if (!view) throw new HttpError(404, "Game not found.", "game_not_found");
+  const response = await buildHostEnvelope(c.env, view.row, view.state, new Date(view.observedAtMs).toISOString(),
+    [], view.row.ledger_sequence, currentUndoFrame(view.row, view.state), view.row.public_revision, view.photos);
   c.header("X-CSRF-Token", c.get("auth").csrfToken);
   return c.json(response);
+});
+
+app.get("/api/host/games/:game/live", async (c) => {
+  const row = await resolveGame(c.env.DB, c.req.param("game"));
+  return connectLive(c.env, row, c.get("auth"), c.req.raw);
 });
 
 app.post("/api/host/games/:game/box-setup", requireCsrf(), async (c) => {
@@ -606,8 +606,8 @@ app.post("/api/host/games/:game/commands", requireCsrf(), async (c) => {
     const undoFrame = command && recordUndoFrame(command, state, result.events);
     const publicEvents = publicEventPayload(row.id, commandId, row.ledger_sequence, result.events);
     const eventCursor = row.ledger_sequence + result.events.length;
-    const response = await buildHostEnvelope(c.env, row, result.state, at, publicEvents, eventCursor, undoFrame);
-    const committed = await commitMainMutation(c.env.DB, {
+    const response = await buildHostEnvelope(c.env, row, result.state, at, publicEvents, eventCursor, undoFrame, row.public_revision + 1);
+    const committed = await withLiveCommit(c.env, c.executionCtx, row.id, deadline => commitMainMutation(c.env.DB, {
       row,
       previousState: state,
       state: result.state,
@@ -618,7 +618,8 @@ app.post("/api/host/games/:game/commands", requireCsrf(), async (c) => {
       response,
       now: at,
       undoFrame,
-    });
+      deadline,
+    }));
     if (committed) {
       c.header("X-CSRF-Token", auth.csrfToken);
       return c.json(response);
@@ -629,7 +630,8 @@ app.post("/api/host/games/:game/commands", requireCsrf(), async (c) => {
     }
     const current = await getGameById(c.env.DB, row.id);
     if (current?.archived_at) assertGameActive(current);
-    if (current && current.version === row.version && current.ledger_sequence !== row.ledger_sequence && attempt < 3) {
+    if (current && current.version === row.version
+      && (current.ledger_sequence !== row.ledger_sequence || current.public_revision !== row.public_revision) && attempt < 3) {
       row = current;
       continue;
     }
@@ -783,8 +785,8 @@ app.post("/api/player/games/:code/join", async (c) => {
     const token = await hmacDigest(row.rng_seed, `join-session:${commandId}:${joinNonce}`);
     const csrf = await hmacDigest(row.rng_seed, `join-csrf:${commandId}:${joinNonce}`);
     const session = await makeSession("player", at, row.id, playerId, 1, { token, csrf });
-    const response = await buildPlayerEnvelope(c.env, row, result.state, playerId, at);
-    const committed = await commitMainMutation(c.env.DB, {
+    const response = await buildPlayerEnvelope(c.env, row, result.state, playerId, at, row.public_revision + 1);
+    const committed = await withLiveCommit(c.env, c.executionCtx, row.id, deadline => commitMainMutation(c.env.DB, {
       row,
       previousState: previous,
       state: result.state,
@@ -794,6 +796,7 @@ app.post("/api/player/games/:code/join", async (c) => {
       actor: { role: "player", id: playerId, sessionId: session.id },
       response,
       now: at,
+      deadline,
       extraStatements: [conditionalSessionInsert(c.env.DB, row.id, commandId, fingerprint, {
         id: session.id,
         tokenDigest: session.tokenDigest,
@@ -805,7 +808,7 @@ app.post("/api/player/games/:code/join", async (c) => {
         createdAt: session.createdAt,
         expiresAt: session.expiresAt,
       })],
-    });
+    }));
     if (!committed) continue;
     setSessionCookie(c, session);
     c.header("X-CSRF-Token", csrf);
@@ -843,8 +846,8 @@ app.post("/api/player/recover", async (c) => {
           AND EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ? AND consumed_by_session_id = ?)`,
     ).bind(recovery.generation, at, row.id, recovery.player_id, digest, session.id),
     c.env.DB.prepare(
-      `UPDATE auth_sessions SET revoked_at = ? WHERE game_id = ? AND player_id = ? AND role = 'player'
-        AND EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ? AND consumed_by_session_id = ?)`,
+      `UPDATE auth_sessions SET revoked_at = ? WHERE game_id = ? AND player_id = ? AND role = 'player' AND revoked_at IS NULL
+        AND EXISTS (SELECT 1 FROM recovery_tokens WHERE token_digest = ? AND consumed_by_session_id = ?) RETURNING id`,
     ).bind(at, row.id, recovery.player_id, digest, session.id),
     c.env.DB.prepare(
       `INSERT INTO auth_sessions
@@ -876,10 +879,13 @@ app.post("/api/player/recover", async (c) => {
     if (current?.archived_at) assertGameActive(current);
     throw new HttpError(410, "That recovery link was already used.", "recovery_used");
   }
-  const current = await getGameById(c.env.DB, row.id);
-  if (!current) throw new HttpError(404, "Game not found.", "game_not_found");
-  const state = await hydrateState(c.env.DB, current);
-  const response = await buildPlayerEnvelope(c.env, current, state, recovery.player_id, at);
+  for (const revoked of (batch[2]?.results ?? []) as { id: string }[]) {
+    revokeLiveSession(c.env, c.executionCtx, row.id, revoked.id);
+  }
+  const view = await readGameView(c.env.DB, row.id, true);
+  if (!view) throw new HttpError(404, "Game not found.", "game_not_found");
+  const response = await buildPlayerEnvelope(c.env, view.row, view.state, recovery.player_id,
+    new Date(view.observedAtMs).toISOString(), view.row.public_revision, view.photos);
   setSessionCookie(c, session);
   c.header("X-CSRF-Token", session.csrf);
   return c.json({ ...response, csrfToken: session.csrf });
@@ -896,13 +902,23 @@ app.get("/api/player/games/:code/snapshot", async (c) => {
     assertGameActive(row);
     throw new HttpError(401, "Sign in is required.", "not_authenticated");
   }
-  const state = await hydrateState(c.env.DB, row);
-  const response = await buildPlayerEnvelope(c.env, row, state, auth.playerId, now());
+  const view = await readGameView(c.env.DB, row.id, true);
+  if (!view) throw new HttpError(404, "Game not found.", "game_not_found");
+  const response = await buildPlayerEnvelope(c.env, view.row, view.state, auth.playerId,
+    new Date(view.observedAtMs).toISOString(), view.row.public_revision, view.photos);
   c.header("X-CSRF-Token", auth.csrfToken);
   return c.json(response);
 });
 
 app.use("/api/player/games/:code/*", requireRole("player"));
+
+app.get("/api/player/games/:code/live", async (c) => {
+  const row = await getGameByCode(c.env.DB, c.req.param("code"));
+  if (!row) throw new HttpError(404, "Game not found.", "game_not_found");
+  const auth = c.get("auth");
+  assertSessionGame(auth, row.id);
+  return connectLive(c.env, row, auth, c.req.raw);
+});
 
 app.put("/api/player/games/:code/pool/:slot", requireCsrf(), async (c) => {
   const body = await jsonBody(c);
@@ -926,11 +942,11 @@ app.put("/api/player/games/:code/pool/:slot", requireCsrf(), async (c) => {
     fingerprint: await requestFingerprint(body),
     sessionId: auth.id,
     now: now(),
-  });
-  const current = await getGameById(c.env.DB, row.id);
-  if (!current) throw new HttpError(404, "Game not found.", "game_not_found");
-  const state = await hydrateState(c.env.DB, current);
-  const response = await buildPlayerEnvelope(c.env, current, state, auth.playerId, now());
+  }, write => withLiveCommit(c.env, c.executionCtx, row.id, write));
+  const view = await readGameView(c.env.DB, row.id, true);
+  if (!view) throw new HttpError(404, "Game not found.", "game_not_found");
+  const response = await buildPlayerEnvelope(c.env, view.row, view.state, auth.playerId,
+    new Date(view.observedAtMs).toISOString(), view.row.public_revision, view.photos);
   c.header("X-CSRF-Token", auth.csrfToken);
   return c.json({ ...response, poolSave: save });
 });
@@ -1038,14 +1054,20 @@ app.put("/api/player/games/:code/photo", requireCsrf(), async (c) => {
   if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
   const { row } = await authorizePhotoUpload(c, "player", auth.playerId);
   if (!c.req.header("Content-Type")?.toLowerCase().startsWith("image/jpeg")) throw new HttpError(415, "Upload a JPEG photo.", "invalid_jpeg");
-  return c.json(await storePhoto(c.env.DB, row.id, "player", auth.playerId, auth.playerId, await c.req.arrayBuffer(), now()));
+  const playerId = auth.playerId;
+  const bytes = await c.req.arrayBuffer();
+  return c.json(await withLiveCommit(c.env, c.executionCtx, row.id, deadline =>
+    storePhoto(c.env.DB, row.id, "player", playerId, playerId, bytes, now(), deadline)));
 });
 
 app.delete("/api/player/games/:code/photo", requireCsrf(), async (c) => {
   const auth = c.get("auth");
   if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
   const { row } = await authorizePhotoUpload(c, "player", auth.playerId);
-  return c.json({ removed: true, revision: await removePhoto(c.env.DB, row.id, "player", auth.playerId, auth.playerId, now()) });
+  const playerId = auth.playerId;
+  const revision = await withLiveCommit(c.env, c.executionCtx, row.id, deadline =>
+    removePhoto(c.env.DB, row.id, "player", playerId, playerId, now(), deadline));
+  return c.json({ removed: true, revision });
 });
 
 app.put("/api/player/games/:code/gifts/:gift/photo", requireCsrf(), async (c) => {
@@ -1053,7 +1075,10 @@ app.put("/api/player/games/:code/gifts/:gift/photo", requireCsrf(), async (c) =>
   const { row, auth } = await authorizePhotoUpload(c, "gift", giftId);
   if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
   if (!c.req.header("Content-Type")?.toLowerCase().startsWith("image/jpeg")) throw new HttpError(415, "Upload a JPEG photo.", "invalid_jpeg");
-  return c.json(await addGiftPhoto(c.env.DB, row.id, giftId, auth.playerId, await c.req.arrayBuffer(), now()));
+  const playerId = auth.playerId;
+  const bytes = await c.req.arrayBuffer();
+  return c.json(await withLiveCommit(c.env, c.executionCtx, row.id, deadline =>
+    addGiftPhoto(c.env.DB, row.id, giftId, playerId, bytes, now(), deadline)));
 });
 
 app.get("/api/photos/:kind/:subject", async (c) => {

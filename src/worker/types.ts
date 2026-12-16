@@ -1,5 +1,6 @@
 export interface Env {
   DB: D1Database;
+  LIVE_ROOMS: DurableObjectNamespace;
   HOST_PASSWORD_VERIFIER: string;
   ALLOWED_ORIGIN: string;
   PUBLIC_APP_URL: string;
@@ -36,6 +37,8 @@ export interface GameRow {
   roster_frozen: number;
   version: number;
   pool_revision: number;
+  public_revision: number;
+  pool_favorites_json: string;
   ledger_sequence: number;
   pool_open: number;
   reveal_public: number;

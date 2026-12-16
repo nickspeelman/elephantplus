@@ -65,14 +65,15 @@ export async function storePhoto(
   uploaderPlayerId: string,
   source: ArrayBuffer,
   now: string,
+  deadline = Number.MAX_SAFE_INTEGER,
 ): Promise<{ revision: number; width: number; height: number }> {
   const sanitized = sanitizeJpeg(new Uint8Array(source));
-  const written = await db
+  const row = await db
     .prepare(
       `INSERT INTO photos
        (game_id, kind, subject_id, uploader_player_id, revision, jpeg, width, height, updated_at)
        SELECT id, ?, ?, ?, 1, ?, ?, ?, ? FROM games
-        WHERE id = ? AND archived_at IS NULL
+        WHERE id = ? AND archived_at IS NULL AND unixepoch('subsec') * 1000 < ?
           AND EXISTS (SELECT 1 FROM players WHERE game_id = games.id AND id = ? AND status <> 'removed')
        ON CONFLICT(game_id, kind, subject_id) DO UPDATE SET
          uploader_player_id = excluded.uploader_player_id,
@@ -80,7 +81,8 @@ export async function storePhoto(
          jpeg = excluded.jpeg,
          width = excluded.width,
          height = excluded.height,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at
+       RETURNING revision`,
     )
     .bind(
       kind,
@@ -91,20 +93,16 @@ export async function storePhoto(
       sanitized.height,
       now,
       gameId,
+      deadline,
       uploaderPlayerId,
     )
-    .run();
-  if (Number(written.meta.changes ?? 0) !== 1) {
+    .first<{ revision: number }>();
+  if (!row) {
     throw await photoWriteError(db, gameId, uploaderPlayerId, "The photo could not be stored.");
   }
-  const row = await db
-    .prepare("SELECT revision FROM photos WHERE game_id = ? AND kind = ? AND subject_id = ?")
-    .bind(gameId, kind, subjectId)
-    .first<{ revision: number }>();
-  if (!row) throw new HttpError(500, "The photo could not be confirmed.", "photo_unconfirmed");
   if (kind === "player") {
     await db
-      .prepare("UPDATE players SET photo_revision = ?, updated_at = ? WHERE game_id = ? AND id = ?")
+      .prepare("UPDATE players SET photo_revision = MAX(photo_revision, ?), updated_at = ? WHERE game_id = ? AND id = ?")
       .bind(row.revision, now, gameId, subjectId)
       .run();
   }
@@ -118,32 +116,29 @@ export async function removePhoto(
   subjectId: string,
   uploaderPlayerId: string,
   now: string,
+  deadline = Number.MAX_SAFE_INTEGER,
 ): Promise<number> {
-  const written = await db
+  const row = await db
     .prepare(
       `INSERT INTO photos
        (game_id, kind, subject_id, uploader_player_id, revision, jpeg, width, height, updated_at)
        SELECT id, ?, ?, ?, 1, NULL, NULL, NULL, ? FROM games
-        WHERE id = ? AND archived_at IS NULL
+        WHERE id = ? AND archived_at IS NULL AND unixepoch('subsec') * 1000 < ?
           AND EXISTS (SELECT 1 FROM players WHERE game_id = games.id AND id = ? AND status <> 'removed')
        ON CONFLICT(game_id, kind, subject_id) DO UPDATE SET
          uploader_player_id = excluded.uploader_player_id,
          revision = photos.revision + 1,
-         jpeg = NULL, width = NULL, height = NULL, updated_at = excluded.updated_at`,
+         jpeg = NULL, width = NULL, height = NULL, updated_at = excluded.updated_at
+       RETURNING revision`,
     )
-    .bind(kind, subjectId, uploaderPlayerId, now, gameId, uploaderPlayerId)
-    .run();
-  if (Number(written.meta.changes ?? 0) !== 1) {
+    .bind(kind, subjectId, uploaderPlayerId, now, gameId, deadline, uploaderPlayerId)
+    .first<{ revision: number }>();
+  if (!row) {
     throw await photoWriteError(db, gameId, uploaderPlayerId, "The photo removal could not be stored.");
   }
-  const row = await db
-    .prepare("SELECT revision FROM photos WHERE game_id = ? AND kind = ? AND subject_id = ?")
-    .bind(gameId, kind, subjectId)
-    .first<{ revision: number }>();
-  if (!row) throw new HttpError(500, "The photo removal could not be confirmed.", "photo_unconfirmed");
   if (kind === "player") {
     await db
-      .prepare("UPDATE players SET photo_revision = ?, updated_at = ? WHERE game_id = ? AND id = ?")
+      .prepare("UPDATE players SET photo_revision = MAX(photo_revision, ?), updated_at = ? WHERE game_id = ? AND id = ?")
       .bind(row.revision, now, gameId, subjectId)
       .run();
   }
@@ -157,6 +152,7 @@ export async function addGiftPhoto(
   playerId: string,
   source: ArrayBuffer,
   now: string,
+  deadline = Number.MAX_SAFE_INTEGER,
 ): Promise<{ revision: number; width: number; height: number }> {
   const sanitized = sanitizeJpeg(new Uint8Array(source));
   // Check the persisted holding as part of the write. A swap may commit while the phone uploads.
@@ -164,7 +160,7 @@ export async function addGiftPhoto(
     `INSERT INTO photos
        (game_id, kind, subject_id, uploader_player_id, revision, jpeg, width, height, updated_at)
      SELECT id, 'gift', ?, ?, 1, ?, ?, ?, ? FROM games
-      WHERE id = ? AND archived_at IS NULL
+      WHERE id = ? AND archived_at IS NULL AND unixepoch('subsec') * 1000 < ?
         AND EXISTS (SELECT 1 FROM players WHERE game_id = games.id AND id = ? AND status <> 'removed')
         AND EXISTS (
           SELECT 1 FROM json_each(games.state_json, '$.holderByGift') AS holder
@@ -186,7 +182,7 @@ export async function addGiftPhoto(
      RETURNING revision`,
   ).bind(
     giftId, playerId, sanitized.bytes.buffer, sanitized.width, sanitized.height, now,
-    gameId, playerId, giftId, playerId,
+    gameId, deadline, playerId, giftId, playerId,
   ).first<{ revision: number }>();
 
   if (!saved) {

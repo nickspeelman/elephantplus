@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ApiError, apiRequest, commandId } from "./api";
 import {
   Busy,
@@ -37,9 +37,11 @@ import {
   settlementView,
   takeRecoveryInvite,
   text,
+  type JsonRecord,
   type NormalizedSnapshot,
 } from "./model";
 import { InfoButton } from "./InfoButton";
+import { boardRevision, mergePlayerBoard, newerPublicBoard, responseBoardRevision, useGameLive, useLiveDrawWeights } from "./liveGame";
 import { ArchivedGame, RoundDivider } from "./RoundDivider";
 import { usePhotoData, useSnapshotWithPhotos } from "./usePhotos";
 import "./player-layout.css";
@@ -777,33 +779,40 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
 }
 
 export default function PlayerApp() {
-  const initialCode = capturedRecoveryInvite?.gameCode || gameFromSearch();
+  const initialCode = (capturedRecoveryInvite?.gameCode || gameFromSearch()).toUpperCase();
   const [gameCode, setGameCode] = useState(initialCode);
   const [recoveryToken, setRecoveryToken] = useState(capturedRecoveryInvite?.token);
   const [rejoinRequired, setRejoinRequired] = useState(false);
   const [snapshot, setSnapshot] = useState<NormalizedSnapshot>();
+  const [source, setSource] = useState<unknown>();
+  const [canSubscribe, setCanSubscribe] = useState(true);
   const [loading, setLoading] = useState(Boolean(initialCode) && !capturedRecoveryInvite);
   const [refreshing, setRefreshing] = useState(false);
   const [lastChecked, setLastChecked] = useState<number>();
   const [error, setError] = useState("");
   const [seatRemoved, setSeatRemoved] = useState(false);
   const requestRef = useRef<Promise<void> | undefined>(undefined);
+  const sourceRef = useRef<unknown>(undefined);
+  const snapshotRef = useRef<NormalizedSnapshot | undefined>(undefined);
+  const displayedRef = useRef<NormalizedSnapshot | undefined>(undefined);
+  const invalidatedPicks = useRef(new Map<number, string>());
+  const privateSyncRequested = useRef<JsonRecord | undefined>(undefined);
   const blockingViewRef = useRef(false);
-  const photoData = usePhotoData(snapshot, "player");
-  const displaySnapshot = useSnapshotWithPhotos(snapshot, photoData);
-  const blockingView = Boolean(displaySnapshot?.roundDivider || displaySnapshot?.archived);
-
-  useEffect(() => {
-    if (blockingView && !blockingViewRef.current) window.scrollTo({ top: 0, left: 0, behavior: "auto" });
-    blockingViewRef.current = blockingView;
-  }, [blockingView]);
 
   const accept = useCallback((response: unknown, fallbackCode?: string) => {
     const next = normalizeSnapshot(response);
     if (!next.code && fallbackCode) next.code = fallbackCode;
-    setSnapshot((previous) => previous?.id === next.id && (
+    const previous = snapshotRef.current;
+    const revision = responseBoardRevision(response);
+    const previousRevision = responseBoardRevision(sourceRef.current);
+    if (previous?.id === next.id && (
       (previous.archived && !next.archived) || next.version < previous.version || next.poolRevision < previous.poolRevision
-    ) ? previous : next);
+      || (revision !== undefined && previousRevision !== undefined && revision < previousRevision)
+    )) return;
+    snapshotRef.current = next;
+    sourceRef.current = response;
+    setSnapshot(next);
+    setSource(response);
     setGameCode(next.code || fallbackCode || "");
     setLastChecked(Date.now());
   }, []);
@@ -816,35 +825,81 @@ export default function PlayerApp() {
       .catch((reason) => {
         if (reason instanceof ApiError && reason.code === "player_removed") {
           setSeatRemoved(true);
+          setCanSubscribe(false);
           setSnapshot(undefined);
         } else if (reason instanceof ApiError && reason.code === "rejoin_required") {
           setRejoinRequired(true);
+          setCanSubscribe(false);
           setSnapshot(undefined);
           setError("");
-        } else if (reason instanceof ApiError && (reason.status === 401 || reason.status === 404)) setSnapshot(undefined);
+        } else if (reason instanceof ApiError && (reason.status === 401 || reason.status === 404)) {
+          setCanSubscribe(false);
+          setSnapshot(undefined);
+        }
         else setError(reason instanceof Error ? reason.message : "Refresh failed. Your last view is still shown.");
       })
-      .finally(() => { requestRef.current = undefined; setRefreshing(false); });
+      .finally(() => { requestRef.current = undefined; setRefreshing(false); setLoading(false); });
     requestRef.current = request;
     return request;
   }, [accept, gameCode]);
 
-  useEffect(() => {
-    if (!gameCode || recoveryToken) { setLoading(false); return; }
-    refresh().finally(() => setLoading(false));
-  }, []);
+  const refreshPublic = useCallback(async () => {
+    await refresh();
+    return sourceRef.current;
+  }, [refresh]);
+  const path = gameCode && !recoveryToken && canSubscribe && !snapshot?.archived
+    ? `/api/player/games/${encodeURIComponent(gameCode)}/live` : undefined;
+  const live = useGameLive({ path, source, refresh: refreshPublic });
+  const board = newerPublicBoard(source, live.frame);
+  const currentSnapshot = useMemo(() => snapshot && board
+    ? normalizeSnapshot(mergePlayerBoard(source, snapshot, board)) : snapshot, [source, snapshot, board]);
+  const photoData = usePhotoData(currentSnapshot, "player");
+  const withPhotos = useSnapshotWithPhotos(currentSnapshot, photoData);
+  const displaySnapshot = useLiveDrawWeights(withPhotos, live.frame);
+  const blockingView = Boolean(displaySnapshot?.roundDivider || displaySnapshot?.archived);
 
   useEffect(() => {
-    if (!snapshot) return;
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 15_000);
-    const visible = () => { if (document.visibilityState === "visible") void refresh(); };
-    document.addEventListener("visibilitychange", visible);
-    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", visible); };
-  }, [refresh, snapshot?.id]);
+    const previous = displayedRef.current;
+    displayedRef.current = currentSnapshot;
+    if (previous?.id !== currentSnapshot?.id) invalidatedPicks.current.clear();
+    if (!snapshot || !currentSnapshot) return;
+    const trading = new Set(currentSnapshot.players.filter((player) => player.status === "trading").map((player) => player.id));
+    if (previous?.id === currentSnapshot.id && previous.poolOpen) {
+      for (const slot of previous.poolSlots) {
+        if (slot.targetPlayerId && !trading.has(slot.targetPlayerId)) invalidatedPicks.current.set(slot.index, slot.targetPlayerId);
+      }
+    }
+    for (const slot of snapshot.poolSlots) {
+      if (slot.targetPlayerId && invalidatedPicks.current.get(slot.index) !== slot.targetPlayerId) invalidatedPicks.current.delete(slot.index);
+    }
+    if (!board || privateSyncRequested.current === board) return;
+    const seatPresent = currentSnapshot.players.some((player) => player.id === snapshot.ownPlayerId);
+    const acquiredBox = currentSnapshot.ownGiftId !== snapshot.ownGiftId
+      && currentSnapshot.gifts.some((gift) => gift.id === currentSnapshot.ownGiftId && gift.isBox);
+    const newPool = currentSnapshot.poolOpen && !snapshot.poolSlots.length;
+    const reopenedPool = currentSnapshot.poolOpen && !snapshot.poolOpen && snapshot.phase === "reveal";
+    const restoredPicks = [...invalidatedPicks.current].filter(([, target]) => currentSnapshot.poolOpen && trading.has(target));
+    if (!seatPresent || acquiredBox || newPool || reopenedPool || restoredPicks.length || (currentSnapshot.archived && !snapshot.archived)) {
+      for (const [slotIndex] of restoredPicks) invalidatedPicks.current.delete(slotIndex);
+      privateSyncRequested.current = board;
+      const revision = boardRevision(board) ?? 0;
+      const pending = requestRef.current;
+      void (async () => {
+        await pending;
+        if (snapshotRef.current?.id === snapshot.id && (responseBoardRevision(sourceRef.current) ?? -1) < revision) await refresh();
+      })();
+    }
+  }, [board, snapshot, currentSnapshot, refresh]);
+
+  useEffect(() => {
+    if (blockingView && !blockingViewRef.current) window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+    blockingViewRef.current = blockingView;
+  }, [blockingView]);
 
   function joined(response: unknown, code: string) {
     setRecoveryToken(undefined);
     setRejoinRequired(false);
+    setCanSubscribe(true);
     setGameInAddress(code);
     setGameCode(code);
     accept(response, code);
@@ -864,7 +919,7 @@ export default function PlayerApp() {
     <Shell
       eyebrow="Player phone"
       phase={shellPhase}
-      actions={snapshot ? <RefreshStatus lastChecked={lastChecked} onRefresh={() => void refresh()} refreshing={refreshing} /> : undefined}
+      actions={snapshot ? <RefreshStatus lastChecked={Math.max(lastChecked ?? 0, live.lastSync ?? 0) || undefined} liveStatus={live.status} onRefresh={() => void refresh()} refreshing={refreshing} /> : undefined}
     >
       {error && <Notice tone="error">{error} <button className="text-button" type="button" onClick={() => void refresh()}>Try again</button></Notice>}
       {!displaySnapshot ? <JoinCard initialCode={gameCode} onJoined={joined} recoveryToken={recoveryToken} rejoinRequired={rejoinRequired} /> : displaySnapshot.archived && !playerFeedbackOpen(displaySnapshot) ? (

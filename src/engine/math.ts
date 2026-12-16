@@ -97,7 +97,11 @@ export function initiativeWeight(
   drawAt: string,
   pauses: PauseInterval[],
 ): number {
-  return 1 + pauseAdjustedMilliseconds(lastDecisionOrRoundStart, drawAt, pauses) / 300_000;
+  return initiativeWeightForWait(pauseAdjustedMilliseconds(lastDecisionOrRoundStart, drawAt, pauses));
+}
+
+export function initiativeWeightForWait(activeWaitMilliseconds: number): number {
+  return 1 + activeWaitMilliseconds / 300_000;
 }
 
 export function chooseWeighted<T>(

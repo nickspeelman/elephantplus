@@ -4,6 +4,8 @@
   "main": "src/worker/index.ts",
   "compatibility_date": "2025-12-01",
   "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": { "bindings": [{ "name": "LIVE_ROOMS", "class_name": "LiveRoom" }] },
+  "migrations": [{ "tag": "live-room-v1", "new_sqlite_classes": ["LiveRoom"] }],
   "d1_databases": [
     {
       "binding": "DB",
@@ -21,6 +23,8 @@
   "env": {
     "production": {
       "name": "elephant-plus-api",
+      "durable_objects": { "bindings": [{ "name": "LIVE_ROOMS", "class_name": "LiveRoom" }] },
+      "migrations": [{ "tag": "live-room-v1", "new_sqlite_classes": ["LiveRoom"] }],
       "d1_databases": [
         {
           "binding": "DB",

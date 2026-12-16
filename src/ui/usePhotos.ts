@@ -16,23 +16,21 @@ function toDataUrl(blob: Blob): Promise<string> {
 export function usePhotoData(snapshot: NormalizedSnapshot | undefined, role: "host" | "player"): PhotoData {
   const [data, setData] = useState<PhotoData>({});
   const loaded = useRef<Record<string, number>>({});
+  const gameId = snapshot?.id;
+  const photoSignature = JSON.stringify([
+    ...(snapshot?.players ?? []).filter((player) => player.photoRevision).map((player) => ["players", player.id, player.photoRevision]),
+    ...(snapshot?.gifts ?? []).filter((gift) => gift.photoRevision).map((gift) => ["gifts", gift.id, gift.photoRevision]),
+  ]);
 
   useEffect(() => {
-    if (!snapshot) return;
+    if (!gameId) return;
     const controller = new AbortController();
-    const photoPath = (kind: "players" | "gifts", id: string, revision: number) => {
+    const revisions = JSON.parse(photoSignature) as ["players" | "gifts", string, number][];
+    const candidates = revisions.map(([kind, id, revision]) => {
       // Skip cached responses from before the API served photos as binary JPEGs.
-      const search = new URLSearchParams({ game: snapshot.id, role, rev: String(revision), wire: "2" });
-      return `/api/photos/${kind}/${encodeURIComponent(id)}?${search}`;
-    };
-    const candidates = [
-      ...snapshot.players
-        .filter((player) => Boolean(player.photoRevision))
-        .map((player) => ({ key: `player:${player.id}`, revision: player.photoRevision!, path: photoPath("players", player.id, player.photoRevision!) })),
-      ...snapshot.gifts
-        .filter((gift) => Boolean(gift.photoRevision))
-        .map((gift) => ({ key: `gift:${gift.id}`, revision: gift.photoRevision!, path: photoPath("gifts", gift.id, gift.photoRevision!) })),
-    ];
+      const search = new URLSearchParams({ game: gameId, role, rev: String(revision), wire: "2" });
+      return { key: `${kind === "players" ? "player" : "gift"}:${id}`, revision, path: `/api/photos/${kind}/${encodeURIComponent(id)}?${search}` };
+    });
     const activeKeys = new Set(candidates.map((photo) => photo.key));
     for (const key of Object.keys(loaded.current)) {
       if (!activeKeys.has(key)) delete loaded.current[key];
@@ -62,13 +60,13 @@ export function usePhotoData(snapshot: NormalizedSnapshot | undefined, role: "ho
         setData((current) => ({ ...current, [photo.key]: value }));
       } catch (reason) {
         if (!(reason instanceof DOMException && reason.name === "AbortError")) {
-          // A failed thumbnail must not disturb play; the next snapshot retries it.
+          // A failed thumbnail must not disturb play.
           delete loaded.current[photo.key];
         }
       }
     }));
     return () => controller.abort();
-  }, [role, snapshot?.id, snapshot?.version, snapshot?.poolRevision, snapshot?.players, snapshot?.gifts]);
+  }, [role, gameId, photoSignature]);
 
   return data;
 }

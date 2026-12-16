@@ -54,6 +54,7 @@ function resultBody(pick: PickRow, poolRevision: number): Record<string, unknown
 export async function savePoolPick(
   db: D1Database,
   input: PoolEditInput,
+  commit: (write: (deadline: number) => Promise<D1Result[]>) => Promise<D1Result[]>,
 ): Promise<Record<string, unknown>> {
   if (input.row.archived_at) {
     throw new HttpError(409, "This game was closed by the host.", "game_archived", {
@@ -138,21 +139,20 @@ export async function savePoolPick(
                     WHERE target.game_id = games.id AND target.id = ?
                       AND target.status = 'trading')`
     : "";
+  const update = db.prepare(
+    `UPDATE games SET pool_revision = pool_revision + 1,
+            ledger_sequence = ledger_sequence + 1,
+            last_command_id = ?, last_command_fingerprint = ?, updated_at = ?
+      WHERE id = ? AND archived_at IS NULL AND pool_open = 1
+        AND EXISTS (SELECT 1 FROM players bettor WHERE bettor.game_id = games.id AND bettor.id = ? AND bettor.status <> 'removed')
+        ${targetPredicate}
+        AND NOT EXISTS (SELECT 1 FROM command_results receipt
+                         WHERE receipt.game_id = games.id AND receipt.command_id = ?)
+        AND unixepoch('subsec') * 1000 < ?`,
+  );
   const updateBindings: unknown[] = [input.commandId, input.fingerprint, input.now, input.row.id, input.player.id];
   if (input.targetPlayerId) updateBindings.push(input.targetPlayerId);
   updateBindings.push(input.commandId);
-  const update = db
-    .prepare(
-      `UPDATE games SET pool_revision = pool_revision + 1,
-              ledger_sequence = ledger_sequence + 1,
-              last_command_id = ?, last_command_fingerprint = ?, updated_at = ?
-        WHERE id = ? AND archived_at IS NULL AND pool_open = 1
-          AND EXISTS (SELECT 1 FROM players bettor WHERE bettor.game_id = games.id AND bettor.id = ? AND bettor.status <> 'removed')
-          ${targetPredicate}
-          AND NOT EXISTS (SELECT 1 FROM command_results receipt
-                           WHERE receipt.game_id = games.id AND receipt.command_id = ?)`,
-    )
-    .bind(...updateBindings);
   const pickMutation = db
     .prepare(
       `INSERT INTO pool_picks
@@ -257,8 +257,26 @@ export async function savePoolPick(
       input.fingerprint,
     );
 
+  const favorites = db.prepare(
+    `WITH tally AS (
+       SELECT pick.target_player_id AS target, COUNT(*) AS votes
+         FROM pool_picks pick JOIN players p ON p.game_id = pick.game_id AND p.id = pick.target_player_id
+        WHERE pick.game_id = ? AND p.status = 'trading' GROUP BY pick.target_player_id
+     ), leaders AS (
+       SELECT json_group_array(target) AS ids FROM (
+         SELECT target FROM tally WHERE votes = (SELECT MAX(votes) FROM tally) ORDER BY target
+       )
+     ) UPDATE games SET
+       public_revision = public_revision + (pool_favorites_json <> (SELECT ids FROM leaders)),
+       pool_favorites_json = (SELECT ids FROM leaders)
+      WHERE id = ? AND last_command_id = ? AND last_command_fingerprint = ?
+        AND NOT EXISTS (SELECT 1 FROM command_results receipt WHERE receipt.game_id = games.id AND receipt.command_id = ?)`,
+  ).bind(input.row.id, input.row.id, input.commandId, input.fingerprint, input.commandId);
+
   try {
-    const results = await db.batch([update, pickMutation, event, commandResult]);
+    const results = await commit(deadline => db.batch([
+      update.bind(...updateBindings, deadline), pickMutation, favorites, event, commandResult,
+    ]));
     if (Number(results[0]?.meta.changes ?? 0) !== 1) {
       const duplicate = await getStoredCommand(db, input.row.id, input.commandId);
       if (duplicate) {

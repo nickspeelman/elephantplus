@@ -24,6 +24,7 @@ import {
   PlayerRows,
   PublicOrder,
   QrJoin,
+  RefreshStatus,
   SearchBox,
   Shell,
   useJoinUrl,
@@ -44,6 +45,7 @@ import {
   type NormalizedSnapshot,
 } from "./model";
 import { ArchivedGame, RoundDivider } from "./RoundDivider";
+import { boardRevision, mergePublicBoard, newerPublicBoard, responseBoardRevision, useGameLive, useLiveDrawWeights } from "./liveGame";
 import { usePhotoData, useSnapshotWithPhotos, type PhotoData } from "./usePhotos";
 import "./host-layout.css";
 
@@ -743,27 +745,21 @@ export default function HostApp() {
   const [source, setSource] = useState<unknown>();
   const [error, setError] = useState("");
   const [undoing, setUndoing] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastChecked, setLastChecked] = useState<number>();
   const [presentation, setPresentation] = useState<RoomPresentation>();
   const presentationRef = useRef<RoomPresentation | undefined>(undefined);
   const channelRef = useRef<BroadcastChannel | undefined>(undefined);
   const sourceRef = useRef<unknown>(undefined);
+  const boardSourceRef = useRef<unknown>(undefined);
   const snapshotRef = useRef<NormalizedSnapshot | undefined>(undefined);
+  const loadingSnapshot = useRef<{ gameId: string; request: Promise<unknown> } | undefined>(undefined);
+  const requestedBoard = useRef<JsonRecord | undefined>(undefined);
   const actionRef = useRef<{ key: string; id: string } | undefined>(undefined);
   const replacementRef = useRef<{ gameId: string; id: string } | undefined>(undefined);
-  const photoData = usePhotoData(snapshot, "host");
-  const photoDataRef = useRef<PhotoData>({});
-  const displaySnapshot = useSnapshotWithPhotos(snapshot, photoData);
   const gameId = snapshot?.id;
   const previousGameId = gameId ? localStorage.getItem(previousGameKey(gameId)) : null;
-  const boardPhotoData = useMemo(() => {
-    const keys = new Set([
-      ...(snapshot?.players ?? []).map((player) => `player:${player.id}`),
-      ...(snapshot?.gifts ?? []).map((gift) => `gift:${gift.id}`),
-    ]);
-    return Object.fromEntries(Object.entries(photoData).filter(([key]) => keys.has(key)));
-  }, [snapshot, photoData]);
-
-  useEffect(() => { photoDataRef.current = boardPhotoData; }, [boardPhotoData]);
 
   const savePresentation = useCallback((id: string, value: RoomPresentation | undefined) => {
     presentationRef.current = value;
@@ -777,8 +773,11 @@ export default function HostApp() {
   const accept = useCallback((value: unknown, clearPresentation = false) => {
     const next = snapshotFrom(value);
     const previous = snapshotRef.current;
+    const revision = responseBoardRevision(value);
+    const previousRevision = responseBoardRevision(sourceRef.current);
     if (previous?.id === next.id && (
       (previous.archived && !next.archived) || next.version < previous.version || next.poolRevision < previous.poolRevision
+      || (revision !== undefined && previousRevision !== undefined && revision < previousRevision)
     )) return;
     if (previous?.id !== next.id || previous.version !== next.version || next.archived !== previous.archived) {
       const events = asArray(pick(asRecord(value), "publicEvents", "events")).map(normalizePublicEvent);
@@ -799,6 +798,7 @@ export default function HostApp() {
     setSource(value);
     sourceRef.current = value;
     setSnapshot(next);
+    setLastChecked(Date.now());
     setAuthenticated(true);
     if (next.id) localStorage.setItem(LAST_GAME_KEY, next.id);
   }, [savePresentation]);
@@ -830,11 +830,57 @@ export default function HostApp() {
   }, [presentation, advancePresentation, savePresentation]);
 
   const load = useCallback(async (id: string) => {
+    if (loadingSnapshot.current?.gameId === id) return loadingSnapshot.current.request;
     const requestedFrom = snapshotRef.current?.id;
     if (requestedFrom && requestedFrom !== id) return;
-    const response = await apiRequest(`/api/host/games/${encodeURIComponent(id)}/snapshot`, { role: "host" });
-    if (snapshotRef.current?.id === requestedFrom) accept(response);
+    setRefreshing(true);
+    const request = apiRequest(`/api/host/games/${encodeURIComponent(id)}/snapshot`, { role: "host" })
+      .then((response) => {
+        if (snapshotRef.current?.id === requestedFrom) accept(response);
+        return sourceRef.current;
+      }).finally(() => {
+        if (loadingSnapshot.current?.request === request) {
+          loadingSnapshot.current = undefined;
+          setRefreshing(false);
+        }
+      });
+    loadingSnapshot.current = { gameId: id, request };
+    return request;
   }, [accept]);
+
+  const refreshPublic = useCallback(() => gameId ? load(gameId) : Promise.resolve(), [gameId, load]);
+  const livePath = gameId && authenticated && !snapshot?.archived ? `/api/host/games/${encodeURIComponent(gameId)}/live` : undefined;
+  const live = useGameLive({ path: livePath, source, refresh: refreshPublic, fetchOnStart: false, visibleOnly: false });
+  const liveBoard = newerPublicBoard(source, live.frame);
+  const mergeableBoard = liveBoard && !liveBoard.archived && liveBoard.version === snapshot?.version ? liveBoard : undefined;
+  const boardSource = useMemo(() => mergeableBoard ? mergePublicBoard(source, mergeableBoard) : source, [source, mergeableBoard]);
+  const currentSnapshot = useMemo(() => mergeableBoard ? snapshotFrom(boardSource) : snapshot, [snapshot, boardSource, mergeableBoard]);
+  const photoData = usePhotoData(currentSnapshot, "host");
+  const photoDataRef = useRef<PhotoData>({});
+  const withPhotos = useSnapshotWithPhotos(currentSnapshot, photoData);
+  const displaySnapshot = useLiveDrawWeights(withPhotos, live.frame);
+  const boardPhotoData = useMemo(() => {
+    const keys = new Set([
+      ...(currentSnapshot?.players ?? []).map((player) => `player:${player.id}`),
+      ...(currentSnapshot?.gifts ?? []).map((gift) => `gift:${gift.id}`),
+    ]);
+    return Object.fromEntries(Object.entries(photoData).filter(([key]) => keys.has(key)));
+  }, [currentSnapshot, photoData]);
+
+  useEffect(() => { photoDataRef.current = boardPhotoData; boardSourceRef.current = boardSource; }, [boardPhotoData, boardSource]);
+
+  useEffect(() => {
+    if (!liveBoard || liveBoard === mergeableBoard || sending || requestedBoard.current === liveBoard) return;
+    requestedBoard.current = liveBoard;
+    const revision = boardRevision(liveBoard) ?? 0;
+    const pending = loadingSnapshot.current?.request;
+    void (async () => {
+      await pending?.catch(() => undefined);
+      if (snapshotRef.current?.id === gameId && (responseBoardRevision(sourceRef.current) ?? -1) < revision) {
+        await refreshPublic().catch(() => undefined);
+      }
+    })();
+  }, [liveBoard, mergeableBoard, sending, refreshPublic, gameId]);
 
   useEffect(() => {
     const last = localStorage.getItem(LAST_GAME_KEY);
@@ -856,7 +902,7 @@ export default function HostApp() {
           type: "snapshot",
           gameId,
           replacement: true,
-          snapshot: { ...asRecord(publicBoardFromResponse(sourceRef.current)), photoData: photoDataRef.current },
+          snapshot: { ...asRecord(publicBoardFromResponse(boardSourceRef.current)), photoData: photoDataRef.current },
           takeStage: presentationRef.current?.stages[presentationRef.current.index],
           takeStageEndsAt: presentationRef.current?.stageEndsAt,
         });
@@ -878,20 +924,14 @@ export default function HostApp() {
       type: "snapshot",
       gameId,
       replacement: false,
-      snapshot: { ...asRecord(publicBoardFromResponse(source)), photoData: boardPhotoData },
+      snapshot: { ...asRecord(publicBoardFromResponse(boardSource)), photoData: boardPhotoData },
       takeStage: presentation?.stages[presentation.index],
       takeStageEndsAt: presentation?.stageEndsAt,
     });
     const root = asRecord(source);
     const publicEvents = asArray(pick(root, "publicEvents", "events"));
     if (publicEvents.length) channelRef.current.postMessage({ type: "events", gameId, version: snapshot?.version, events: publicEvents });
-  }, [gameId, source, snapshot?.version, snapshot?.poolRevision, boardPhotoData, presentation]);
-
-  useEffect(() => {
-    if (!snapshot || snapshot.archived || snapshot.phase.toLowerCase() !== "lobby" || !snapshot.id) return;
-    const timer = window.setInterval(() => load(snapshot.id).catch(() => undefined), 5_000);
-    return () => window.clearInterval(timer);
-  }, [load, snapshot?.id, snapshot?.phase, snapshot?.archived]);
+  }, [gameId, source, boardSource, snapshot?.version, snapshot?.poolRevision, boardPhotoData, presentation]);
 
   async function send(type: string, payload: JsonRecord = {}) {
     if (!snapshot?.id) return;
@@ -899,6 +939,7 @@ export default function HostApp() {
     const key = JSON.stringify([snapshot.id, snapshot.version, type, payload]);
     if (actionRef.current?.key !== key) actionRef.current = { key, id: commandId() };
     const attempt = actionRef.current;
+    setSending(true);
     try {
       const response = await apiRequest(`/api/host/games/${encodeURIComponent(snapshot.id)}/commands`, {
         method: "POST",
@@ -914,7 +955,7 @@ export default function HostApp() {
         if (snapshotRef.current?.id === snapshot.id) setError(reason instanceof Error ? reason.message : "The action could not be recorded.");
       }
       throw reason;
-    }
+    } finally { setSending(false); }
   }
 
   async function closeAndOpenNewGame(confirmation: string) {
@@ -972,7 +1013,9 @@ export default function HostApp() {
   }
 
   async function signOut() {
-    try { await apiRequest("/api/host/logout", { method: "POST", role: "host", body: {} }); } finally {
+    const game = snapshotRef.current?.id;
+    const path = game ? `/api/host/logout?game=${encodeURIComponent(game)}` : "/api/host/logout";
+    try { await apiRequest(path, { method: "POST", role: "host", body: {} }); } finally {
       clearCsrf("host");
       setAuthenticated(false);
       setSnapshot(undefined);
@@ -1021,6 +1064,8 @@ export default function HostApp() {
         eyebrow="Host console"
         actions={(
           <>
+            {snapshot && live.status && <RefreshStatus liveStatus={live.status} lastChecked={Math.max(lastChecked ?? 0, live.lastSync ?? 0) || undefined}
+              onRefresh={() => void refreshPublic().catch(() => undefined)} refreshing={refreshing} />}
             {snapshot && <button className="button button--quiet" type="button" onClick={() => window.open(boardUrl, "elephant-room-board")}>Open room board</button>}
             {snapshot && !snapshot.archived && snapshot.players.length > 0 && <RejoinControl key={`rejoin-${snapshot.id}`} players={snapshot.players} issue={recovery} />}
             {removalAvailable && <RemovePlayerControl key={snapshot.id} snapshot={snapshot} send={send} />}

@@ -490,10 +490,12 @@ export function QrJoin({ url, code, label = "Join the exchange" }: { url: string
 
 export function RefreshStatus({
   lastChecked,
+  liveStatus,
   onRefresh,
   refreshing,
 }: {
   lastChecked?: number;
+  liveStatus?: "connecting" | "syncing" | "live" | "reconnecting";
   onRefresh: () => void;
   refreshing: boolean;
 }) {
@@ -502,8 +504,10 @@ export function RefreshStatus({
     const timer = window.setInterval(() => tick((value) => value + 1), 1_000);
     return () => window.clearInterval(timer);
   }, []);
+  const connectionLabel = liveStatus && { live: "Live", connecting: "Connecting…", syncing: "Syncing…", reconnecting: "Reconnecting…" }[liveStatus];
   return (
     <div className="refresh-status">
+      {connectionLabel && <span className={liveStatus === "live" ? "refresh-status__live" : undefined} role="status">{connectionLabel}</span>}
       <span>{lastChecked ? `Last checked ${formatAge(Date.now() - lastChecked)}` : "Not checked yet"}</span>
       <button className="refresh-button" type="button" onClick={onRefresh} disabled={refreshing}>
         {refreshing ? "Refreshing…" : "Refresh"}

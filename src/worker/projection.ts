@@ -180,8 +180,9 @@ export function hostControls(state: GameState): Record<string, unknown> {
   };
 }
 
-function augmentPublic(state: GameState, asOf: string, joinUrl?: string): Record<string, unknown> {
-  const publicProjection = getPublicProjection(state, asOf);
+export function augmentPublic(state: GameState, asOf: string, joinUrl?: string, favoritePlayerIds?: string[]): Record<string, unknown> {
+  const publicProjection = getPublicProjection(state, asOf, favoritePlayerIds);
+  delete publicProjection.poolRevision;
   const controls = hostControls(state);
   const scheduledPlayerId = state.phase === "opening"
     ? state.opening?.order[state.opening.cursor]
@@ -227,6 +228,7 @@ function augmentPublic(state: GameState, asOf: string, joinUrl?: string): Record
       decidingNow: controls.decisionPlayerId === id,
       scheduledNow: scheduledPlayerId === id,
       drawWeight: weight?.weight,
+      activeWaitMilliseconds: weight?.activeWaitMilliseconds,
       drawRank: ranks.get(id),
       passStatus: weight?.passStatus,
       drawStatus,
