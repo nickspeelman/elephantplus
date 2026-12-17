@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import QRCode from "qrcode";
+import { hasGifHeader, PROFILE_GIF_MIME } from "../shared/profile-gif";
 import elephantMark from "./elephant-white.png";
 import { apiRequest } from "./api";
 import { giftIsAvailable, giftsForPhase } from "./DirectoryFilters";
 import { InfoButton } from "./InfoButton";
-import { prepareCameraJpeg } from "./images";
+import { isGifDataUrl, prepareCameraJpeg, readImageBytes } from "./images";
 import { PhotoCrop } from "./PhotoCrop";
 import {
   type GiftView,
@@ -110,17 +111,27 @@ function PhotoImage({ src, className, fallback }: { src?: string; className?: st
 
 export function Avatar({ player, large = false }: { player: Pick<PlayerView, "name" | "photoRevision" | "photoUrl" | "id">; large?: boolean }) {
   const initials = player.name.split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase();
+  const animated = isGifDataUrl(player.photoUrl);
   return (
     <span className={large ? "avatar avatar--large" : "avatar"} aria-label={`${player.name} photo`}>
-      <PhotoImage src={player.photoUrl} fallback={initials} />
+      {animated ? (
+        <>
+          <PhotoImage src={player.photoUrl} className="avatar__gif" />
+          <b className="avatar__gif-initials" aria-hidden="true">{initials}</b>
+        </>
+      ) : <PhotoImage src={player.photoUrl} fallback={initials} />}
     </span>
   );
+}
+
+export function playerIsLocked(player?: Pick<PlayerView, "status">): boolean {
+  return player?.status.toLowerCase() === "locked";
 }
 
 export function Person({ player, prominent = false }: { player?: PlayerView; prominent?: boolean }) {
   if (!player) return <span className="muted">Waiting…</span>;
   return (
-    <div className={prominent ? "person person--prominent" : "person"}>
+    <div className={`person${prominent ? " person--prominent" : ""}${playerIsLocked(player) ? " person--locked" : ""}`}>
       <Avatar player={player} large={prominent} />
       <div>
         <strong>{player.name}</strong>
@@ -168,41 +179,36 @@ function odds(value?: number): string {
   return value === undefined ? "—" : `${value.toFixed(1)}%`;
 }
 
+const shieldedGiftReason = "Shielded until someone chooses to pass or Round 2 ends.";
+
 function giftUnavailableReason(gift: GiftView): string | undefined {
-  if (/shield/i.test(gift.state)) return "Shielded until another player passes.";
+  if (/shield/i.test(gift.state)) return shieldedGiftReason;
   if (gift.unavailableReason) return gift.unavailableReason;
   if (/\blocked\b/i.test(gift.state)) return "This gift is locked.";
   return undefined;
 }
 
-function LockOddsExplanation({ gift }: { gift?: GiftView }) {
-  if (gift?.holderKind === "host") {
-    return (
-      <>
-        <p>A host trade has no defensive lock or take lock roll. Taking from the host ends the turn.</p>
-        <p>An ordinary gift on the host table keeps its stored lock odds for later, if it returns to a player.</p>
-      </>
-    );
-  }
+function LockOddsExplanation() {
   return (
     <>
-      <p><b>Lock Odds</b> is the gift’s current chance of producing a defensive lock offer when an eligible player tries to take it.</p>
-      <p><b>Defensive Lock</b> shows that offer chance for the current target. If offered, the holder chooses <b>Lock</b> or <b>Allow swap</b>.</p>
-      <p><b>Take Lock</b> is the chance the gift reaches 100% and locks with the taker if the swap goes through.</p>
+      <p><b>Lock Odds</b> start at the gift’s base each turn and rise when the gift is taken.</p>
+      <p><b>Defensive Lock</b> is the chance that a player holding the target gift gets an offer. If offered, the holder chooses <b>Lock</b> or <b>Allow swap</b>. A host trade skips this roll.</p>
+      <p><b>Take Lock</b> is the chance the gift reaches 100% and locks with the taker if the swap goes through. At 0%, the swap can still raise the odds for future takes.</p>
       <ul>
-        <li><b>After a successful take:</b> the gift taken from another player gains lock odds by a random amount. Repeated takes of that gift and longer chains make the increases bigger.</li>
-        <li><b>At the end of the turn:</b> most of the increase from that chain wears off. Unlocked gifts in players’ hands keep a small share.</li>
-        <li><b>After a full pass through the order:</b> unlocked gifts in players’ hands gain lock odds. A gift that hits 100% locks with its holder. That’s a <b>cycle lock</b>.</li>
+        <li>A successful take of an ordinary gift adds a random amount to its lock odds, including on a host trade. Repeated takes of that gift and longer chains make the increases bigger.</li>
+        <li><b>At the end of the turn</b>, most gains cool off. The base lock odds are the floor. A host trade ends the turn and saves the full gain on unlocked gifts.</li>
+        <li>A full pass through the order raises base lock odds, including on the host table. A gift that reaches 100% locks with its player. That’s a <b>cycle lock</b>. A gift at 100% on the host table locks with the player who takes it.</li>
       </ul>
-      <p>Gifts that were taken more often when available in Round 2 start with lower odds and build them more slowly.</p>
+      <p>Gifts start Round 3 at 40% lock odds or less. Gifts that were taken more often when available in Round 2 start with lower odds and build them more slowly.</p>
     </>
   );
 }
 
 function GiftSwapOdds({ gift, showInfo, unavailableReason }: { gift: GiftView; showInfo: boolean; unavailableReason?: string }) {
   if (gift.isBox) return null;
-  const defense = gift.defensiveOfferPending ? undefined : gift.defensiveLockOdds;
-  const current = gift.defensiveOfferPending || defense !== undefined || gift.holderKind === "host"
+  const hostGift = gift.holderKind === "host";
+  const defense = hostGift || gift.defensiveOfferPending ? undefined : gift.defensiveLockOdds;
+  const current = gift.defensiveOfferPending || defense !== undefined
     ? undefined
     : gift.lockOdds;
   const take = gift.takeLockOdds;
@@ -214,18 +220,18 @@ function GiftSwapOdds({ gift, showInfo, unavailableReason }: { gift: GiftView; s
       )}
       <div className="directory-odds__line">
         {current !== undefined && (
-          <span className="directory-odds__metric"><b>{odds(current)}</b> Lock Odds</span>
+          <span className="directory-odds__metric"><b>{odds(current)}</b> {hostGift ? "Base Lock Odds" : "Lock Odds"}</span>
         )}
         {defense !== undefined && (
           <span className="directory-odds__metric"><b>{odds(defense)}</b> Defensive Lock</span>
         )}
-        {defense !== undefined && take !== undefined && <span className="directory-odds__separator" aria-hidden="true">|</span>}
+        {(defense !== undefined || current !== undefined) && take !== undefined && <span className="directory-odds__separator" aria-hidden="true">|</span>}
         {take !== undefined && (
           <span className="directory-odds__metric"><b>{odds(take)}</b> Take Lock</span>
         )}
         {showInfo && (
           <InfoButton label={`Explain lock odds for ${gift.name}`} title="How lock odds work">
-            <LockOddsExplanation gift={gift} />
+            <LockOddsExplanation />
             {unavailableReason && <p><b>Availability now:</b> {unavailableReason}</p>}
           </InfoButton>
         )}
@@ -255,8 +261,9 @@ export function currentDrawOddsPercent(player: PlayerView, players: PlayerView[]
 
 function drawStatusLabel(player: PlayerView): string {
   const status = normalizedDrawStatus(player);
+  if (playerIsLocked(player)) return "Locked · out of the draw";
   if (player.scheduledNow || status === "current-scheduled-turn") return "Current turn";
-  if (status === "locked" || status === "out-of-draw" || player.status.toLowerCase() === "locked") return "Out of the draw";
+  if (status === "locked" || status === "out-of-draw") return "Out of the draw";
   if (playerIsEligibleForDraw(player)) return "Awaiting draw";
   if (status === "already-drawn-this-pass" || status.includes("eligible-again-next-pass") || status.includes("next-pass")) {
     return "Already drawn this pass";
@@ -427,8 +434,9 @@ export function PlayerRows({
         const showAvailability = Boolean(gift && (round === "round2" || round === "round3"));
         const available = gift && giftIsAvailable(gift);
         const shielded = gift && /shield/i.test(gift.state);
+        const locked = playerIsLocked(player);
         return (
-          <article key={player.id || player.name} className={`player-row ${player.id === ownPlayerId ? "is-you" : ""}`}>
+          <article key={player.id || player.name} className={`player-row${player.id === ownPlayerId ? " is-you" : ""}${locked ? " is-locked" : ""}`}>
             <Person player={player} />
             <div className={player.giftPhotoUrl ? "player-row__holding player-row__holding--with-photo" : "player-row__holding"}>
               <PhotoImage className="gift-thumbnail gift-thumbnail--small" src={player.giftPhotoUrl} />
@@ -439,10 +447,10 @@ export function PlayerRows({
               {showAvailability && (
                 <div className="player-row__gift-status">
                   <span className={`status-chip status-chip--${available ? "available" : "unavailable"}`}>{available ? "Available" : "Unavailable"}</span>
-                  {shielded && <span className="gift-shield" role="img" aria-label="Shielded" title="Shielded until another player passes">🛡️</span>}
+                  {shielded && <span className="gift-shield" role="img" aria-label="Shielded" title={shieldedGiftReason}>🛡️</span>}
                 </div>
               )}
-              {!showOpeningStatus && !showAvailability && <span>{player.status}</span>}
+              {!showOpeningStatus && !showAvailability && (!locked || round !== "round3") && <span>{locked ? "Locked" : player.status}</span>}
             </div>
             {round === "round2" && <SwapTokens count={player.tokens ?? 0} />}
             {round === "round3" && <PlayerDrawOdds player={player} drawRoster={drawRoster} showWeight={showDrawWeight} />}
@@ -522,12 +530,14 @@ export function PhotoControl({
   onSaved,
   canRemove = true,
   facing = "user",
+  allowAnimatedGif = false,
 }: {
   endpoint: string;
   label: string;
   onSaved: () => void | Promise<void>;
   canRemove?: boolean;
   facing?: "user" | "environment";
+  allowAnimatedGif?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -577,10 +587,10 @@ export function PhotoControl({
     }
   }
 
-  async function savePhoto(jpeg: Blob) {
+  async function savePhoto(image: Blob) {
     setBusy(true);
     try {
-      await apiRequest(endpoint, { method: "PUT", body: jpeg, role: "player", headers: { "Content-Type": "image/jpeg" } });
+      await apiRequest(endpoint, { method: "PUT", body: image, role: "player", headers: { "Content-Type": image.type } });
       setPhoto(undefined);
       await onSaved();
     } finally {
@@ -588,12 +598,29 @@ export function PhotoControl({
     }
   }
 
-  function choosePhoto(event: ChangeEvent<HTMLInputElement>) {
+  async function choosePhoto(event: ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0];
     if (!file) return;
     closeCamera();
     setError("");
-    setPhoto(file);
+    if (!allowAnimatedGif) { setPhoto(file); return; }
+    event.currentTarget.value = "";
+    setBusy(true);
+    try {
+      const signature = new Uint8Array(await readImageBytes(file.slice(0, 6)));
+      if (hasGifHeader(signature)) {
+        const gif = file.slice(0, file.size, PROFILE_GIF_MIME);
+        const { validateProfileGifSource } = await import("./animated-gif");
+        await validateProfileGifSource(gif);
+        setPhoto(gif);
+      } else if (file.type === PROFILE_GIF_MIME) {
+        throw new Error("This GIF could not be opened. Try another GIF.");
+      } else setPhoto(file);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The selected photo could not be opened.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function takePhoto() {
@@ -626,13 +653,14 @@ export function PhotoControl({
     }
   }
 
-  if (photo) return <PhotoCrop photo={photo} onSave={savePhoto} onCancel={() => setPhoto(undefined)} disabled={busy} />;
+  if (photo) return <PhotoCrop photo={photo} onSave={savePhoto} onCancel={() => setPhoto(undefined)} disabled={busy}
+    animated={allowAnimatedGif && photo.type === PROFILE_GIF_MIME} />;
 
   return (
     <div className="photo-control">
       <label className="button button--quiet photo-picker">
         {busy ? "Preparing photo…" : label}
-        <input type="file" accept="image/*" onChange={choosePhoto} disabled={busy} />
+        <input type="file" accept={allowAnimatedGif ? "image/*,.gif" : "image/*"} onChange={choosePhoto} disabled={busy} />
       </label>
       {hasCameraPreview ? (
         <button className="button button--quiet" type="button" aria-expanded={camera !== "closed"} onClick={openCamera} disabled={busy}>Use camera</button>

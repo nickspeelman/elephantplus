@@ -16,9 +16,22 @@ import type {
   ReplayProjection,
   SecretReplayProjection,
   SettlementState,
+  TargetRef,
 } from "../shared/domain";
+import { LAST_ORDINARY_GIFT_LOCKED_REASON } from "../shared/domain";
 import { RuleError, invariant } from "./errors";
-import { calculateLockParameters, chooseWeighted, cycleIncrease, initiativeWeight, pauseAdjustedMilliseconds, takeIncrease, turnCarryover } from "./math";
+import {
+  calculateLockParameters,
+  chooseWeighted,
+  cycleIncrease,
+  initiativeWeight,
+  LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION,
+  pauseAdjustedMilliseconds,
+  takeIncrease,
+  takeLockPreview,
+  turnCarryover,
+  UNTAKEN_BONUS_LOCK_INITIALIZATION,
+} from "./math";
 
 export function cloneState(state: GameState): GameState {
   return structuredClone(state);
@@ -61,6 +74,14 @@ export function exchangeGiftHolders(state: GameState, first: GiftId, second: Gif
 
 export function activePlayerIds(state: GameState): PlayerId[] {
   return state.playerOrder.filter(id => state.players[id]?.status === "trading");
+}
+
+export function takeLockOddsForGift(state: GameState, giftId: GiftId): number {
+  const gift = state.gifts[giftId];
+  const turn = state.round3?.turn;
+  if (gift?.kind !== "ordinary" || !gift.lock || !turn) return 0;
+  return takeLockPreview(turn.currentOdds[giftId] ?? gift.lock.base, gift.lock.factor,
+    turn.giftTakeCounts[giftId] ?? 0, turn.successfulSwaps);
 }
 
 export function exchangeShouldClose(state: GameState): boolean {
@@ -132,6 +153,12 @@ interface EventReplayWork {
   successfulSwaps: number;
   giftTakeCounts: Record<GiftId, number>;
   invalidationCommands: Set<string>;
+}
+
+interface ReplaySwap {
+  target: TargetRef;
+  targetGiftId: GiftId;
+  handedGiftId: GiftId;
 }
 
 const POOL_ONLY_EVENT_TYPES = new Set([
@@ -369,6 +396,7 @@ function applyReplayEvent(
   work: EventReplayWork,
   event: EventDraft,
   commandWillClose: boolean,
+  completedSwap: ReplaySwap | undefined,
 ): void {
   if (applyPoolEvent(work, event)) return;
   const data = event.data;
@@ -564,7 +592,11 @@ function applyReplayEvent(
       const counts = data.counts as EventReplayWork["round2Counts"];
       replayAssert(sameValue(work.round2Counts, counts), "Round 2 counters did not reconcile against their transaction deltas.", event);
       const parameters = data.parameters as Record<GiftId, Omit<OrdinaryLockState, "locked">>;
-      const expected = calculateLockParameters(work.playerOrder.length, work.round2Counts);
+      const initialization = data.lockInitialization;
+      replayAssert(initialization === undefined || initialization === UNTAKEN_BONUS_LOCK_INITIALIZATION
+        || initialization === LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION,
+        "Round 3 recorded an unknown lock initialization.", event);
+      const expected = calculateLockParameters(work.playerOrder.length, work.round2Counts, initialization ?? "legacy");
       replayAssert(sameValue(parameters, expected), "Round 3 parameters did not reproduce from the Round 2 counters.", event);
       for (const [giftId, parameter] of Object.entries(expected)) {
         work.lockState[giftId] = { ...structuredClone(parameter), locked: false };
@@ -608,7 +640,7 @@ function applyReplayEvent(
     case "SWAP_COMPLETED": {
       const attackerId = data.attackerId as PlayerId;
       const defenderId = data.displacedPlayerId as PlayerId | undefined;
-      const target = data.target as { kind: "player"; playerId: PlayerId } | { kind: "host"; slotId: HostSlotId };
+      const target = data.target as TargetRef;
       const targetGiftId = data.targetGiftId as GiftId;
       const handedGiftId = data.handedGiftId as GiftId;
       replayAssert(work.holders[handedGiftId]?.kind === "player" && work.holders[handedGiftId]?.playerId === attackerId, "A Round 3 handed-away gift was not held by the attacker.", event);
@@ -640,7 +672,13 @@ function applyReplayEvent(
       const lock = work.lockState[giftId];
       replayAssert(lock, "An odds change referenced an ordinary gift without parameters.", event, { giftId });
       const trigger = data.trigger as string;
-      if (trigger === "successful-player-take") {
+      const holder = work.holders[giftId];
+      const heldByActivePlayer = holder?.kind === "player" && work.playerOrder.includes(holder.playerId)
+        && !work.lockedPlayers.has(holder.playerId);
+      if (trigger === "successful-player-take" || trigger === "successful-host-take") {
+        const targetKind = trigger === "successful-host-take" ? "host" : "player";
+        replayAssert(completedSwap?.target.kind === targetKind && completedSwap.targetGiftId === giftId
+          && heldByActivePlayer && !lock.locked, "A take odds increase did not match the gift acquired in that swap.", event, { giftId });
         const before = data.before as number;
         const after = data.after as number;
         replayAssert(nearlyEqual(work.currentOdds[giftId] ?? lock.base, before) && nearlyEqual(after, before + (data.increase as number)), "A take odds increase did not reconcile.", event, { giftId });
@@ -655,7 +693,19 @@ function applyReplayEvent(
         replayAssert(nearlyEqual(lock.base, data.baseBefore as number) && nearlyEqual(work.currentOdds[giftId] ?? lock.base, data.currentBefore as number), "A turn cooldown did not start from the reconstructed base/current odds.", event, { giftId });
         replayAssert(nearlyEqual(data.baseAfter as number, turnCarryover(lock.base, data.currentBefore as number, lock.s, lock.w)), "A turn cooldown did not match the lock formula.", event, { giftId });
         lock.base = data.baseAfter as number;
+      } else if (trigger === "host-trade-carryover") {
+        const current = work.currentOdds[giftId];
+        const returnedToHost = completedSwap?.target.kind === "host" && completedSwap.handedGiftId === giftId
+          && holder?.kind === "host" && holder.slotId === completedSwap.target.slotId;
+        replayAssert(completedSwap?.target.kind === "host" && !lock.locked && (heldByActivePlayer || returnedToHost)
+          && (work.giftTakeCounts[giftId] ?? 0) > 0 && current !== undefined,
+        "Full carryover applies only to an unlocked gift taken during a turn that ends with a host trade.", event, { giftId });
+        replayAssert(nearlyEqual(lock.base, data.baseBefore as number) && nearlyEqual(current, data.currentBefore as number)
+          && nearlyEqual(current, data.baseAfter as number), "Host-trade carryover did not preserve the current lock odds.", event, { giftId });
+        lock.base = current;
       } else if (trigger === "cycle-increase") {
+        replayAssert(!lock.locked && (heldByActivePlayer || holder?.kind === "host"),
+          "A cycle increase did not match an unlocked gift held by a trading player or the host.", event, { giftId });
         replayAssert(nearlyEqual(lock.base, data.before as number) && nearlyEqual(data.after as number, (data.before as number) + (data.increase as number)), "A cycle increase did not reconcile.", event, { giftId });
         const sample = data.sample as number;
         replayAssert(sample >= 0 && sample < 1 && nearlyEqual(data.increase as number, cycleIncrease(sample, lock.factor, data.cycle as number)), "A cycle increase did not match its random sample and lock formula.", event, { giftId });
@@ -671,6 +721,16 @@ function applyReplayEvent(
       if (data.cause === "take" || data.cause === "cycle") {
         const odds = data.cause === "take" ? work.currentOdds[giftId] : lock.base;
         replayAssert(odds !== undefined && odds >= 100, "A mandatory lock occurred below 100% lock odds.", event, { giftId });
+      }
+      if (data.cause === "last-gift") {
+        const remainingOrdinary = Object.entries(work.lockState).filter(([id, state]) => {
+          const holder = work.holders[id];
+          return state && !state.locked && holder?.kind === "player"
+            && work.playerOrder.includes(holder.playerId) && !work.lockedPlayers.has(holder.playerId);
+        });
+        replayAssert(work.phase === "round3" && work.poolStatus === "open" && commandWillClose
+          && remainingOrdinary.length === 1 && remainingOrdinary[0]?.[0] === giftId,
+          "The final automatic lock did not match the only unlocked ordinary gift held by a player.", event, { giftId });
       }
       lock.locked = true;
       lock.lockedAt = event.at;
@@ -848,7 +908,14 @@ export function replayEventsWithSecrets(events: EventDraft[]): ReplayWithSecrets
         work.gameVersion += 1;
       }
     }
-    const willClose = group.some(event => event.type === "EXCHANGE_CLOSED");
+    const closing = group.find(event => event.type === "EXCHANGE_CLOSED");
+    const finalGiftLock = group.find(event => event.type === "GIFT_LOCKED" && event.data.cause === "last-gift");
+    if (finalGiftLock || closing?.data.reason === LAST_ORDINARY_GIFT_LOCKED_REASON) {
+      replayAssert(finalGiftLock && closing?.data.reason === LAST_ORDINARY_GIFT_LOCKED_REASON,
+        "The final automatic lock and the exchange closure reason did not reconcile.", finalGiftLock ?? closing);
+    }
+    const willClose = Boolean(closing);
+    let completedSwap: ReplaySwap | undefined;
     for (const event of group) {
       if (event.type === "STATE_COMMITTED") {
         checkpointCount += 1;
@@ -858,7 +925,14 @@ export function replayEventsWithSecrets(events: EventDraft[]): ReplayWithSecrets
           checkpoint: expected,
         });
       } else if (!correction) {
-        applyReplayEvent(work, event, willClose);
+        applyReplayEvent(work, event, willClose, completedSwap);
+        if (event.type === "SWAP_COMPLETED") {
+          completedSwap = {
+            target: event.data.target as TargetRef,
+            targetGiftId: event.data.targetGiftId as GiftId,
+            handedGiftId: event.data.handedGiftId as GiftId,
+          };
+        }
       }
     }
   }

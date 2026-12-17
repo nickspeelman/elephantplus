@@ -1,6 +1,6 @@
 import type { GameState, TargetPreview } from "../shared/domain";
 import { getHostProjection, getPlayerProjection, getPublicProjection } from "../engine/projections";
-import { giftOfPlayer } from "../engine/state";
+import { giftOfPlayer, takeLockOddsForGift } from "../engine/state";
 import { heldGiftForPhoto } from "./photos";
 
 function namedPlayer(state: GameState, playerId?: string): string {
@@ -22,9 +22,12 @@ function targetRows(state: GameState, targets: TargetPreview[]): Record<string, 
       name: gift?.kind === "ordinary" ? gift.name : gift ? `Mystery Box ${gift.color}` : "Gift",
       holderName: holder,
       holderId: preview.target.kind === "player" ? preview.target.playerId : undefined,
+      holderKind: preview.target.kind,
       slotId: preview.target.kind === "host" ? preview.target.slotId : undefined,
+      lockOdds: preview.target.kind === "host" && gift?.kind === "ordinary" && gift.lock
+        ? Math.min(100, gift.lock.base) : undefined,
       defensiveLockOdds: preview.defensiveOfferProbability,
-      takeLockOdds: preview.takeLockProbabilityIfSwapGoesThrough,
+      takeLockOdds: preview.target.kind === "host" ? takeLockOddsForGift(state, preview.target.giftId) : preview.takeLockProbabilityIfSwapGoesThrough,
       unavailableReason: preview.unavailableReason,
     };
   });
@@ -41,7 +44,7 @@ function unavailableReason(state: GameState, giftId: string, actorId?: string): 
   if (state.phase === "round2" && state.round2?.turn) {
     const turn = state.round2.turn;
     if (gift.kind !== "ordinary" || holder.kind === "host") return "Mystery Boxes and host gifts are not available in Round 2.";
-    if (state.round2.shieldGiftId === giftId) return "Shielded until another player passes.";
+    if (state.round2.shieldGiftId === giftId) return "Shielded until someone chooses to pass or Round 2 ends.";
     if (turn.lastSuccessfulSwap?.attackerId === holder.playerId) return "No immediate swap-back.";
     if (state.players[actorId]?.tokens === 0) return "No swap tokens remaining.";
     if (!turn.decision.legalGiftIds.includes(giftId)) return "Unavailable for this decision.";
@@ -243,7 +246,8 @@ export function augmentPublic(state: GameState, asOf: string, joinUrl?: string, 
     const gift = state.gifts[id];
     const holder = row.holder as Record<string, unknown>;
     const heldByHostInRound2 = state.phase === "round2" && gift?.kind === "ordinary" && holder?.kind === "host";
-    const stateLabel = heldByHostInRound2 ? "Unavailable" : row.locked
+    const heldByHostInRound3 = state.phase === "round3" && holder?.kind === "host";
+    const stateLabel = heldByHostInRound2 ? "Unavailable" : heldByHostInRound3 ? "Available" : row.locked
       ? "Locked"
       : row.shielded
         ? "Shielded"
@@ -262,8 +266,15 @@ export function augmentPublic(state: GameState, asOf: string, joinUrl?: string, 
       state: stateLabel,
       defensiveLockOdds: preview?.defensiveOfferProbability ?? offer?.defenseOdds,
       defensiveOfferPending: offer ? true : undefined,
-      takeLockOdds: preview?.takeLockProbabilityIfSwapGoesThrough ?? offer?.takeLockProbabilityIfSwapGoesThrough,
-      unavailableReason: heldByHostInRound2 ? "Host gifts enter play in Round 3." : preview ? preview.unavailableReason : unavailableReason(state, id, actorId),
+      takeLockOdds: preview?.target.kind === "host" ? takeLockOddsForGift(state, id)
+        : preview?.takeLockProbabilityIfSwapGoesThrough ?? offer?.takeLockProbabilityIfSwapGoesThrough,
+      // Host-table gifts are publicly available throughout Round 3. The host
+      // action controls still use the engine's legal target list, so actor-only
+      // restrictions (for example, a Mystery Box not returning to the host)
+      // do not turn the public gift directory into a false global status.
+      unavailableReason: heldByHostInRound2 ? "Host gifts enter play in Round 3."
+        : heldByHostInRound3 ? undefined
+          : preview ? preview.unavailableReason : unavailableReason(state, id, actorId),
     };
   });
   const order = state.phase === "opening"

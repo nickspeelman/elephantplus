@@ -65,6 +65,17 @@
 .player-game .own-status__tokens { align-content: center; }
 .player-game .own-status__tokens .swap-tokens { justify-items: start; }
 
+.player-game .own-status--locked :is(.own-status__turn, .own-status__gift) {
+  border: 1px solid var(--locked-line);
+  border-radius: 0.65rem;
+  padding: 0.45rem 0.65rem;
+  background: var(--locked-surface);
+  color: var(--locked-ink);
+}
+
+.player-game .own-status--locked :is(.own-status__turn, .own-status__gift) :is(.eyebrow, .gift-photo-button),
+.player-game .own-status--locked .own-status__gift > span { color: var(--locked-muted); }
+
 .player-tabs {
   position: sticky;
   z-index: 8;

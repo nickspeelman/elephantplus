@@ -10,6 +10,8 @@ export type PrizeHostSlotId = "host-a" | "host-b";
 export type HostSlotId = PrizeHostSlotId | `host-removed-${PlayerId}`;
 
 export const RULES_VERSION = "1.0" as const;
+// Retained for replaying games that used the automatic final gift lock.
+export const LAST_ORDINARY_GIFT_LOCKED_REASON = "last-ordinary-gift-locked";
 
 export type Phase =
   | "lobby"
@@ -24,6 +26,8 @@ export type Holder =
   | { kind: "host"; slotId: HostSlotId }
   | { kind: "wrapped" };
 
+export type LockCause = "pass" | "defensive" | "take" | "cycle" | "last-gift";
+
 export interface OrdinaryLockState {
   d: number;
   w: number;
@@ -32,7 +36,7 @@ export interface OrdinaryLockState {
   base: number;
   locked: boolean;
   lockedAt?: string;
-  cause?: "pass" | "defensive" | "take" | "cycle";
+  cause?: LockCause;
 }
 
 export interface Round2GiftCounts {

@@ -22,11 +22,12 @@ function clampPosition(value: number): number {
   return Math.max(-1, Math.min(1, value));
 }
 
-export function PhotoCrop({ photo, onSave, onCancel, disabled = false }: {
+export function PhotoCrop({ photo, onSave, onCancel, disabled = false, animated = false }: {
   photo: Blob;
-  onSave: (jpeg: Blob) => void | Promise<void>;
+  onSave: (image: Blob) => void | Promise<void>;
   onCancel: () => void;
   disabled?: boolean;
+  animated?: boolean;
 }) {
   const titleId = useId();
   const title = useRef<HTMLHeadingElement>(null);
@@ -92,8 +93,10 @@ export function PhotoCrop({ photo, onSave, onCancel, disabled = false }: {
     setPreparing(true);
     setError("");
     try {
-      const jpeg = await cropToJpeg(image.current, crop);
-      await onSave(jpeg);
+      const cropped = animated
+        ? await (await import("./animated-gif")).cropToAnimatedGif(photo, crop)
+        : await cropToJpeg(image.current, crop);
+      await onSave(cropped);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not save the cropped photo.");
     } finally {
@@ -105,7 +108,7 @@ export function PhotoCrop({ photo, onSave, onCancel, disabled = false }: {
     <section className="photo-crop" aria-labelledby={titleId}>
       <header className="photo-crop__heading">
         <h3 id={titleId} ref={title} tabIndex={-1}>Crop photo</h3>
-        <p>Drag to position the photo. Only the circle is saved.</p>
+        <p>{animated ? "Drag to position the GIF. The saved circle will keep moving." : "Drag to position the photo. Only the circle is saved."}</p>
       </header>
       <div
         className="photo-crop__preview"
@@ -129,7 +132,7 @@ export function PhotoCrop({ photo, onSave, onCancel, disabled = false }: {
               if (width && height) setDimensions({ width, height });
               else setError("That photo has no readable dimensions.");
             }}
-            onError={() => setError("This photo could not be opened. Try a JPEG, PNG, or screenshot.")}
+            onError={() => setError(animated ? "This GIF could not be opened. Try another GIF." : "This photo could not be opened. Try a JPEG, PNG, or screenshot.")}
             style={crop && dimensions ? {
               width: `${dimensions.width / crop.edge * 100}%`,
               height: `${dimensions.height / crop.edge * 100}%`,

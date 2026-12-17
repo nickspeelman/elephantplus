@@ -123,6 +123,17 @@ describe("UI snapshot normalization", () => {
     });
   });
 
+  it("recognizes a Round 3 host target from its slot in a saved or older snapshot", () => {
+    const snapshot = normalizeSnapshot({
+      snapshot: { game: { id: "g1", phase: "round3" }, host: {
+        legalTargets: [{ giftId: "lamp", kind: "ordinary", name: "Lamp", holderName: "Host", slotId: "host-removed-seat" }],
+      } },
+    });
+    expect(snapshot.legalTargets).toEqual([expect.objectContaining({
+      id: "lamp", holderKind: "host", holderSlotId: "host-removed-seat",
+    })]);
+  });
+
   it("derives the public reveal and pool result from canonical settlement fields", () => {
     const snapshot = normalizeSnapshot({
       publicBoard: {

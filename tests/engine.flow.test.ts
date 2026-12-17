@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { EngineContext, EventDraft, GameCommand, GameState, PlayerId } from "../src/engine";
+import type { EngineContext, EventDraft, GameCommand, GameState, PlayerId, Round2GiftCounts } from "../src/engine";
 import {
   RuleError,
   SequenceIds,
@@ -9,16 +9,22 @@ import {
   applyPoolCommand,
   buildReplayProjection,
   buildSecretReplayProjection,
+  calculateLockParameters,
   createGame,
+  cycleIncrease,
   getHostProjection,
   getPlayerProjection,
   getPublicProjection,
   giftOfPlayer,
   joinPlayer,
+  LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION,
   poolFavoritePlayerIds,
   replayEvents,
   replayEventsWithSecrets,
+  takeIncrease,
+  turnCarryover,
   undoLastHostAction,
+  UNTAKEN_BONUS_LOCK_INITIALIZATION,
 } from "../src/engine";
 import { hostControls, playerSnapshot } from "../src/worker/projection";
 import { replayPool, verifyExportLedger } from "../src/worker/replay";
@@ -188,13 +194,27 @@ describe("ELEPHANT+ engine full flow", () => {
   it("replays reopening the pool when undo restores the last trading turn before reveal", () => {
     const f = fixtureInRound3(2);
     f.command("DRAW_ROUND_3");
+    const actor = f.state.round3!.scheduledPlayerId!;
+    const lastPlayer = f.playerIds.find(id => id !== actor)!;
+    const lastGift = giftOfPlayer(f.state, lastPlayer)!;
     f.command("PASS_AND_LOCK");
     f.command("DRAW_ROUND_3");
+    const pick = applyPoolCommand(f.state, {
+      type: "SET_POOL_PICK", commandId: "pick-final-ordinary", expectedPoolRevision: f.state.pool.revision,
+      playerId: actor, slotId: f.state.pool.slotsByPlayer[actor]![0]!.id, targetPlayerId: lastPlayer,
+    }, f.context);
+    f.state = pick.state;
+    f.events.push(...pick.events);
     const before = f.state;
     const actionStart = f.events.length;
     f.command("PASS_AND_LOCK");
     expect(f.state.phase).toBe("reveal");
     expect(f.state.pool.status).toBe("frozen");
+    expect(f.state.gifts[lastGift]).toMatchObject({ lock: { locked: true, cause: "pass" } });
+    expect(f.state.pool.slotsByPlayer[actor]![0]!.targetPlayerId).toBeUndefined();
+    const invalidatedPicks = f.events.slice(actionStart).flatMap(({ type, data }) => type === "POOL_PICK_INVALIDATED"
+      ? [{ slotId: data.slotId as string, editSequence: data.editSequence as number }]
+      : []);
 
     const undo = undoLastHostAction(f.state, {
       commandId: "undo-exchange-close",
@@ -203,11 +223,15 @@ describe("ELEPHANT+ engine full flow", () => {
       originalCommandId: f.events[actionStart]!.commandId,
       actionLabel: "pass and lock",
       before,
-      invalidatedPicks: [],
+      invalidatedPicks,
     }, f.context);
     expect(undo.state.phase).toBe("round3");
     expect(undo.state.pool.status).toBe("open");
     expect(undo.state.pool.revision).toBe(f.state.pool.revision + 1);
+    expect(undo.state.gifts[lastGift]).toEqual(before.gifts[lastGift]);
+    expect(undo.state.pool.slotsByPlayer[actor]![0]).toMatchObject({
+      targetPlayerId: lastPlayer, prioritySequence: before.pool.slotsByPlayer[actor]![0]!.prioritySequence,
+    });
     expect(replayEvents([...f.events, ...undo.events])).toEqual(buildReplayProjection(undo.state));
   });
 
@@ -482,6 +506,96 @@ describe("ELEPHANT+ engine full flow", () => {
     expect(f.state.round3?.turn).toBeDefined();
   });
 
+  it("lets the only remaining player start Round 3 and trade their ordinary gift with the host", () => {
+    const f = fixtureInRound2(2);
+    const [departed, staying] = f.playerIds;
+    const hostGift = giftOfPlayer(f.state, departed!)!;
+    const lastGift = giftOfPlayer(f.state, staying!)!;
+    f.command("REMOVE_PLAYER", { playerId: departed });
+    while (f.state.round2?.turn) f.command("ROUND_2_PASS");
+    f.command("START_ROUND_3");
+
+    expect(f.state.phase).toBe("round3");
+    expect(f.state.pool.status).toBe("open");
+    expect(f.state.players[staying!]!.status).toBe("trading");
+    expect(f.state.gifts[lastGift]).toMatchObject({ lock: { locked: false } });
+    expect(f.events.some(event => event.type === "INITIATIVE_DRAWN")).toBe(false);
+
+    f.command("DRAW_ROUND_3");
+    f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } });
+    expect(f.state.phase).toBe("reveal");
+    expect(f.state.pool.status).toBe("frozen");
+    expect(f.state.gifts[giftOfPlayer(f.state, staying!)!]?.kind).toBe("box");
+    expect(f.state.holderByGift[lastGift]).toEqual({ kind: "host", slotId: "host-a" });
+    expect(f.state.gifts[hostGift]).toMatchObject({ lock: { locked: false } });
+    expect(f.events.find(event => event.type === "EXCHANGE_CLOSED")?.data.reason).toBe("all-active-players-locked-or-holding-boxes");
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+  });
+
+  it.each([false, true])("keeps trading when a removal leaves one unlocked ordinary gift (turn pending: %s)", (drawn) => {
+    const f = fixtureInRound3(2);
+    f.context.random = new SequenceRandom([0], 0.5);
+    if (drawn) f.command("DRAW_ROUND_3");
+    const [departed, staying] = f.playerIds;
+    const lastGift = giftOfPlayer(f.state, staying!)!;
+    const start = f.events.length;
+    f.command("REMOVE_PLAYER", { playerId: departed });
+
+    expect(f.state.phase).toBe("round3");
+    expect(f.state.round3!.turn).toBeUndefined();
+    expect(f.state.round3!.pending).toEqual([staying]);
+    expect(f.state.gifts[lastGift]).toMatchObject({ lock: { locked: false } });
+    expect(f.events.slice(start).some(event => event.type === "DECISION_CANCELED")).toBe(drawn);
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+
+    f.command("DRAW_ROUND_3");
+    f.command("PASS_AND_LOCK");
+    expect(f.state.phase).toBe("reveal");
+    expect(f.state.players[staying!]).toMatchObject({ status: "locked", lockedGiftId: lastGift });
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+  });
+
+  it("replays all three starting odds models and shows positive defense even when a take cannot lock", () => {
+    const f = fixtureInRound3();
+    const reconciled = f.events.find(event => event.type === "ROUND_2_RECONCILED")!;
+    expect(reconciled.data.lockInitialization).toBe(LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION);
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+
+    const counts = reconciled.data.counts as Record<string, Round2GiftCounts>;
+    for (const initialization of ["legacy", UNTAKEN_BONUS_LOCK_INITIALIZATION] as const) {
+      const oldLedger = structuredClone(f.events);
+      const oldReconciliation = oldLedger.find(event => event.type === "ROUND_2_RECONCILED")!;
+      if (initialization === "legacy") delete oldReconciliation.data.lockInitialization;
+      else oldReconciliation.data.lockInitialization = initialization;
+      const oldParameters = calculateLockParameters(f.playerIds.length, counts, initialization);
+      oldReconciliation.data.parameters = oldParameters;
+      const oldCheckpoint = buildReplayProjection(f.state);
+      for (const [id, lock] of Object.entries(oldParameters)) oldCheckpoint.lockState[id] = { ...lock, locked: false };
+      const lastEvent = oldLedger.at(-1)!;
+      expect(lastEvent.type).toBe("STATE_COMMITTED");
+      lastEvent.data.replay = oldCheckpoint;
+      expect(replayEvents(oldLedger)).toEqual(oldCheckpoint);
+    }
+
+    const changedModel = structuredClone(f.events);
+    const changedReconciliation = changedModel.find(event => event.type === "ROUND_2_RECONCILED")!;
+    delete changedReconciliation.data.lockInitialization;
+    expect(() => replayEvents(changedModel)).toThrow(/parameters did not reproduce/);
+    changedReconciliation.data.lockInitialization = "future-model";
+    expect(() => replayEvents(changedModel)).toThrow(/unknown lock initialization/);
+
+    f.command("DRAW_ROUND_3");
+    const targets = f.state.round3!.turn!.decision!.legalTargets;
+    const ordinary = targets.find(({ target }) => target.kind === "player")!;
+    const gift = f.state.gifts[ordinary.target.giftId]!;
+    expect(gift.kind).toBe("ordinary");
+    if (gift.kind !== "ordinary") throw new Error("Expected an ordinary gift.");
+    expect(ordinary.defensiveOfferProbability).toBe(gift.lock!.base / 100);
+    expect(ordinary.defensiveOfferProbability).toBeGreaterThan(0.10);
+    expect(ordinary.takeLockProbabilityIfSwapGoesThrough).toBe(0);
+    expect(targets.filter(({ target }) => target.kind === "host").every(preview => preview.defensiveOfferProbability === 0)).toBe(true);
+  });
+
   it("keeps scheduled turns separate from a Round 2 chain and counts opportunities once", () => {
     const f = fixtureInRound3(3);
     expect(f.state.phase).toBe("round3");
@@ -529,6 +643,69 @@ describe("ELEPHANT+ engine full flow", () => {
       f.command("ROUND_2_PASS");
     }
     if (f.state.round2?.turn) expect(f.state.players[defenderId]!.tokens).toBe(2);
+  });
+
+  it("moves the Round 2 shield only on a voluntary Pass, never on a forced chain end", () => {
+    const zeroToken = fixtureInRound2(4);
+    const voluntaryCursor = zeroToken.events.length;
+    zeroToken.command("ROUND_2_PASS");
+    const shieldGiftId = zeroToken.state.round2!.shieldGiftId!;
+    const voluntaryEvents = zeroToken.events.slice(voluntaryCursor);
+    expect(voluntaryEvents.some(event => event.type === "DECISION_RESOLVED" && event.data.action === "pass")).toBe(true);
+    expect(voluntaryEvents.some(event => event.type === "SHIELD_MOVED" && event.data.toGiftId === shieldGiftId)).toBe(true);
+
+    const shieldHolder = zeroToken.state.holderByGift[shieldGiftId];
+    if (shieldHolder.kind !== "player") throw new Error("Expected a player-held shield");
+    const scheduled = zeroToken.state.round2!.turn!.scheduledPlayerId;
+    const others = zeroToken.playerIds.filter(id => id !== shieldHolder.playerId && id !== scheduled);
+    const [third, fourth] = others;
+    if (!third || !fourth) throw new Error("Expected four Round 2 players");
+    const swapWith = (playerId: PlayerId): void => {
+      const targetGiftId = giftOfPlayer(zeroToken.state, playerId)!;
+      expect(zeroToken.state.round2!.turn!.decision.legalGiftIds).toContain(targetGiftId);
+      zeroToken.command("ROUND_2_SWAP", { targetGiftId });
+    };
+    swapWith(third);   // scheduled -> third
+    swapWith(fourth);  // third spends their only token -> fourth
+    swapWith(scheduled); // fourth -> scheduled
+    const forcedCursor = zeroToken.events.length;
+    swapWith(third);   // scheduled spends their last token; third is displaced at zero
+    const forcedEvents = zeroToken.events.slice(forcedCursor);
+    expect(forcedEvents.some(event => event.type === "DECISION_RESOLVED"
+      && event.data.action === "forced-zero-tokens"
+      && event.data.shieldMoved === false
+      && event.data.shieldGiftId === shieldGiftId)).toBe(true);
+    expect(forcedEvents.some(event => event.type === "SHIELD_MOVED")).toBe(false);
+    expect(zeroToken.state.round2!.shieldGiftId).toBe(shieldGiftId);
+
+    const publicRound2 = getPublicProjection(zeroToken.state) as {
+      gifts: Array<{ id: string; shielded: boolean }>;
+      round2: { shieldGiftId?: string };
+    };
+    expect(publicRound2.round2.shieldGiftId).toBe(shieldGiftId);
+    expect(publicRound2.gifts.filter(gift => gift.shielded).map(gift => gift.id)).toEqual([shieldGiftId]);
+    const shieldBoard = playerSnapshot(zeroToken.state, zeroToken.playerIds[0]!, zeroToken.clock.now(), {
+      photoRevisions: [], feedbackSubmitted: false, joinUrl: "https://example.test/?game=ELPHNT",
+    }).publicBoard as { gifts: Array<{ id: string; unavailableReason?: string }> };
+    expect(shieldBoard.gifts.find(gift => gift.id === shieldGiftId)?.unavailableReason)
+      .toBe("Shielded until someone chooses to pass or Round 2 ends.");
+
+    // With three players, the shield plus the immediate-swap-back rule can leave
+    // a displaced player with a token but no legal target. That forced outcome
+    // must preserve the same shield as well.
+    const noTarget = fixtureInRound2(3);
+    noTarget.command("ROUND_2_PASS");
+    const noTargetShield = noTarget.state.round2!.shieldGiftId!;
+    const onlyLegalGift = noTarget.state.round2!.turn!.decision.legalGiftIds[0]!;
+    const noTargetCursor = noTarget.events.length;
+    noTarget.command("ROUND_2_SWAP", { targetGiftId: onlyLegalGift });
+    const noTargetEvents = noTarget.events.slice(noTargetCursor);
+    expect(noTargetEvents.some(event => event.type === "DECISION_RESOLVED"
+      && event.data.action === "forced-no-targets"
+      && event.data.shieldMoved === false
+      && event.data.shieldGiftId === noTargetShield)).toBe(true);
+    expect(noTargetEvents.some(event => event.type === "SHIELD_MOVED")).toBe(false);
+    expect(noTarget.state.round2!.shieldGiftId).toBe(noTargetShield);
   });
 
   it("resumes a defensive offer without rerolling, invalidates only picks on a defensive lock, and preserves initiative", () => {
@@ -604,13 +781,36 @@ describe("ELEPHANT+ engine full flow", () => {
     expect(f.state.round3!.lastDecisionAt[defender]).toBeDefined();
   });
 
-  it("applies a take lock to the new holder while the displaced player keeps deciding", () => {
-    const f = fixtureInRound3(3);
+  it("returns the choice to the attacker after a defensive lock leaves one unlocked ordinary gift", () => {
+    const f = fixtureInRound3(2);
+    f.context.random = new SequenceRandom([0, 0], 0);
+    f.command("DRAW_ROUND_3");
+    const attacker = f.state.round3!.scheduledPlayerId!;
+    const defender = f.state.round3!.pending[0]!;
+    const holdings = structuredClone(f.state.holderByGift);
+    f.command("ROUND_3_TAKE", { target: { kind: "player", playerId: defender } });
+    f.command("RESOLVE_DEFENSE", { choice: "lock" });
+
+    expect(f.state.phase).toBe("round3");
+    expect(f.state.round3!.turn!.actorId).toBe(attacker);
+    expect(f.state.holderByGift).toEqual(holdings);
+    expect(f.events.filter(event => event.type === "GIFT_LOCKED").map(({ data }) => [data.playerId, data.cause]))
+      .toEqual([[defender, "defensive"]]);
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+
+    f.command("PASS_AND_LOCK");
+    expect(f.state.phase).toBe("reveal");
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+  });
+
+  it.each([2, 3])("applies a take lock while the displaced player keeps deciding (%i players)", (playerCount) => {
+    const f = fixtureInRound3(playerCount);
     f.context.random = new SequenceRandom([0], 0.5);
     f.command("DRAW_ROUND_3");
     const attacker = f.state.round3!.scheduledPlayerId!;
     const defender = f.state.round3!.pending[0]!;
     const targetGiftId = giftOfPlayer(f.state, defender)!;
+    const handedGiftId = giftOfPlayer(f.state, attacker)!;
     const gift = f.state.gifts[targetGiftId];
     if (gift.kind !== "ordinary" || !gift.lock) throw new Error("Expected ordinary gift");
     gift.lock.base = 99;
@@ -618,8 +818,12 @@ describe("ELEPHANT+ engine full flow", () => {
     f.state.round3!.turn!.currentOdds[targetGiftId] = 99;
     f.context.random = new SequenceRandom([0.999, 0.999], 0.999); // defense misses, increase crosses 100
     f.command("ROUND_3_TAKE", { target: { kind: "player", playerId: defender } });
+
+    expect(f.state.phase).toBe("round3");
     expect(f.state.players[attacker]!.status).toBe("locked");
     expect(f.state.players[attacker]!.lockedGiftId).toBe(targetGiftId);
+    expect(f.state.players[defender]!.status).toBe("trading");
+    expect(giftOfPlayer(f.state, defender)).toBe(handedGiftId);
     expect(f.state.round3!.turn!.actorId).toBe(defender);
     expect(f.state.round3!.scheduledPlayerId).toBe(attacker);
   });
@@ -640,12 +844,13 @@ describe("ELEPHANT+ engine full flow", () => {
     expect(f.state.round3!.pending).toContain(responder);
   });
 
-  it("applies cycle locks simultaneously only after the final chain in the pass ends", () => {
+  it.each([true, false])("settles cycle locks only after the final chain (both reach 100: %s)", (bothCycleLock) => {
     const f = fixtureInRound3(2);
+    let eligibleIndex = 0;
     for (const gift of Object.values(f.state.gifts)) {
       if (gift.kind === "ordinary" && gift.lock) {
         gift.lock.base = 99;
-        gift.lock.factor = 10;
+        gift.lock.factor = eligibleIndex++ === 0 || bothCycleLock ? 10 : 0.025;
       }
     }
     f.context.random = new SequenceRandom([0], 0.5);
@@ -656,12 +861,23 @@ describe("ELEPHANT+ engine full flow", () => {
     f.command("DRAW_ROUND_3");
     f.context.random = new SequenceRandom([], 0.5);
     f.command("PASS_AND_PLAY");
-    expect(f.state.phase).toBe("reveal");
-    expect(Object.values(f.state.players).every(player => player.status === "locked")).toBe(true);
-    expect(f.events.filter(event => event.type === "GIFT_LOCKED").every(event => event.data.cause === "cycle")).toBe(true);
+    expect(f.state.phase).toBe(bothCycleLock ? "reveal" : "round3");
+    expect(f.events.filter(event => event.type === "GIFT_LOCKED").map(event => event.data.cause))
+      .toEqual(bothCycleLock ? ["cycle", "cycle"] : ["cycle"]);
+    if (!bothCycleLock) {
+      expect(f.state.round3!.pending).toHaveLength(1);
+      const lastPlayer = f.state.round3!.pending[0]!;
+      const lastGift = giftOfPlayer(f.state, lastPlayer)!;
+      expect(f.state.gifts[lastGift]).toMatchObject({ lock: { base: 99.5, locked: false } });
+
+      f.command("DRAW_ROUND_3");
+      f.command("PASS_AND_PLAY");
+      expect(f.state.phase).toBe("reveal");
+      expect(f.state.gifts[lastGift]).toMatchObject({ lock: { base: 100.125, cause: "cycle" } });
+    }
   });
 
-  it("ends a host trade immediately and gives a returning box holder no host target", () => {
+  it("applies a full ordinary host take increase, ends the turn, and gives a box holder no host target", () => {
     const f = fixtureInRound3(3);
     f.context.random = new SequenceRandom([0], 0.5);
     f.command("DRAW_ROUND_3");
@@ -673,23 +889,39 @@ describe("ELEPHANT+ engine full flow", () => {
       .find(([, holder]) => holder.kind === "host" && holder.slotId === "host-a")![0];
     const hostedOrdinary = f.state.gifts[hostedOrdinaryId]!;
     if (hostedOrdinary.kind !== "ordinary" || !hostedOrdinary.lock) throw new Error("Expected a hosted ordinary gift");
-    const hostedBase = hostedOrdinary.lock.base;
+    const { base: hostedBase, factor } = hostedOrdinary.lock;
     const eventCursor = f.events.length;
     f.context.random = new SequenceRandom([0], 0.5);
     f.command("DRAW_ROUND_3");
+    const sample = 0.25;
+    f.context.random = new SequenceRandom([sample], 0.5);
     f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } });
-    const returnedHostedGift = f.state.gifts[hostedOrdinaryId]!;
-    if (returnedHostedGift.kind !== "ordinary" || !returnedHostedGift.lock) throw new Error("Expected the returned ordinary gift");
-    expect(returnedHostedGift.lock.base).toBe(hostedBase);
-    expect(f.events.slice(eventCursor).some(event =>
-      event.type === "LOCK_ODDS_CHANGED" && event.data.giftId === hostedOrdinaryId,
-    )).toBe(false);
-    for (const gift of Object.values(f.state.gifts)) {
-      if (gift.kind === "ordinary" && gift.lock && !gift.lock.locked) {
-        gift.lock.base = 0;
-        gift.lock.factor = 0;
-      }
-    }
+    const increase = takeIncrease(sample, factor, 1, 1);
+    const expected = hostedBase + increase;
+    expect(f.state.gifts[hostedOrdinaryId]).toMatchObject({ lock: { base: expected, locked: false } });
+    expect(f.state.round3!.turn).toBeUndefined();
+    const hostTradeEvents = f.events.slice(eventCursor);
+    expect(hostTradeEvents.some(event => event.type === "DEFENSE_ROLLED")).toBe(false);
+    expect(hostTradeEvents.filter(event => event.type === "LOCK_ODDS_CHANGED").map(event => event.data))
+      .toMatchObject([
+        { trigger: "successful-host-take", giftId: hostedOrdinaryId, before: hostedBase, after: expected, sample, increase, giftTakeCount: 1, successfulSwapCount: 1, factor },
+        { trigger: "host-trade-carryover", giftId: hostedOrdinaryId, baseBefore: hostedBase, currentBefore: expected, baseAfter: expected },
+      ]);
+    expect(hostTradeEvents.find(event => event.type === "ROUND_3_TURN_ENDED")?.data)
+      .toMatchObject({ successfulSwaps: 1, giftTakeCounts: { [hostedOrdinaryId]: 1 } });
+    const projection = buildReplayProjection(f.state);
+    expect(replayEvents(f.events)).toEqual(projection);
+
+    const wrongTarget = structuredClone(f.events);
+    wrongTarget.find(event => event.data.trigger === "successful-host-take")!.data.trigger = "successful-player-take";
+    expect(() => replayEvents(wrongTarget)).toThrow(/did not match the gift acquired in that swap/);
+
+    const legacy = structuredClone(f.events.filter((event, index) => index < eventCursor || event.type !== "LOCK_ODDS_CHANGED"));
+    const legacyProjection = structuredClone(projection);
+    legacyProjection.lockState[hostedOrdinaryId]!.base = hostedBase;
+    legacy.slice(eventCursor).find(event => event.type === "ROUND_3_TURN_ENDED")!.data.giftTakeCounts = {};
+    legacy.at(-1)!.data.replay = legacyProjection;
+    expect(replayEvents(legacy)).toEqual(legacyProjection);
     // Other players pass and play so the box holder remains active for the next cycle.
     const remainingThisCycle = f.state.round3!.pending.length;
     for (let index = 0; index < remainingThisCycle; index += 1) {
@@ -704,6 +936,233 @@ describe("ELEPHANT+ engine full flow", () => {
     const legal = f.state.round3!.turn!.decision!.legalTargets;
     expect(legal.some(item => item.target.kind === "host")).toBe(false);
     expect(f.state.round3!.turn!.decision!.passOptions).toEqual(["pass-and-play"]);
+    const boxHolderSnapshot = playerSnapshot(f.state, boxActor, f.clock.now(), {
+      photoRevisions: [], feedbackSubmitted: false, joinUrl: "https://example.test/?game=ELPHNT",
+    });
+    const publicHostGifts = (boxHolderSnapshot.publicBoard as {
+      gifts: Array<{ holder: { kind: string }; state: string; unavailableReason?: string }>;
+    }).gifts.filter(gift => gift.holder.kind === "host");
+    expect(publicHostGifts).toHaveLength(2);
+    expect(publicHostGifts.every(gift => gift.state === "Available" && gift.unavailableReason === undefined)).toBe(true);
+    expect(() => f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } }))
+      .toThrow(/not available/iu);
+  });
+
+  it("boosts a host gift past 100 without locking it, then locks it immediately when taken", () => {
+    const f = fixtureInRound3(3);
+    f.context.random = new SequenceRandom([0], 0.5);
+    f.command("DRAW_ROUND_3");
+    const boxHolder = f.state.round3!.scheduledPlayerId!;
+    const hostedGiftId = giftOfPlayer(f.state, boxHolder)!;
+    const hostedGift = f.state.gifts[hostedGiftId]!;
+    if (hostedGift.kind !== "ordinary" || !hostedGift.lock) throw new Error("Expected an ordinary gift for the host table");
+    const { base, factor } = hostedGift.lock;
+    const toHostCursor = f.events.length;
+    f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } });
+    expect(f.events.slice(toHostCursor).some(event => event.type === "LOCK_ODDS_CHANGED")).toBe(false);
+
+    const sample = 0.99;
+    f.context.random = {
+      next: label => label.startsWith("cycle-increase:") && label.endsWith(`:${hostedGiftId}`) ? sample : 0,
+    };
+    let expected = base;
+    for (let cycle = 1; expected < 100 && cycle <= 20; cycle += 1) {
+      const pending = f.state.round3!.pending.length;
+      const start = f.events.length;
+      for (let turn = 0; turn < pending; turn += 1) {
+        f.command("DRAW_ROUND_3");
+        f.command("PASS_AND_PLAY");
+      }
+      const increase = cycleIncrease(sample, factor, cycle);
+      expect(f.events.slice(start).find(event => event.type === "LOCK_ODDS_CHANGED" && event.data.giftId === hostedGiftId)?.data)
+        .toMatchObject({ trigger: "cycle-increase", cycle, sample, factor, before: expected, increase, after: expected + increase });
+      expected += increase;
+      expect(f.state.gifts[hostedGiftId]).toMatchObject({ lock: { base: expected, locked: false } });
+      expect(f.state.holderByGift[hostedGiftId]).toEqual({ kind: "host", slotId: "host-a" });
+    }
+    expect(expected).toBeGreaterThanOrEqual(100);
+    expect(f.events.some(event => event.type === "GIFT_LOCKED" && event.data.giftId === hostedGiftId)).toBe(false);
+
+    f.command("DRAW_ROUND_3");
+    expect(f.state.round3!.scheduledPlayerId).toBe(boxHolder);
+    f.command("PASS_AND_PLAY");
+    f.command("DRAW_ROUND_3");
+    const taker = f.state.round3!.scheduledPlayerId!;
+    const hostOffer = f.state.round3!.turn!.decision!.legalTargets.find(offer => offer.target.giftId === hostedGiftId)!;
+    expect(hostOffer).toMatchObject({ target: { kind: "host", slotId: "host-a" }, defensiveOfferProbability: 0, takeLockProbabilityIfSwapGoesThrough: 1 });
+
+    // A turn saved under the old rules may have cached a zero host-take preview.
+    hostOffer.takeLockProbabilityIfSwapGoesThrough = 0;
+    expect(hostControls(f.state).legalTargets).toContainEqual(expect.objectContaining({ giftId: hostedGiftId, lockOdds: 100, takeLockOdds: 1 }));
+    const start = f.events.length;
+    f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } });
+    expect(f.events.slice(start).find(event => event.type === "TAKE_ATTEMPTED")?.data.displayedOdds)
+      .toEqual({ defensiveOfferProbability: 0, takeLockProbabilityIfSwapGoesThrough: 1 });
+    expect(f.events.slice(start).some(event => event.type === "DEFENSE_ROLLED")).toBe(false);
+    expect(f.events.slice(start).find(event => event.type === "GIFT_LOCKED")?.data)
+      .toMatchObject({ giftId: hostedGiftId, playerId: taker, cause: "take", lockOdds: expected + takeIncrease(0, factor, 1, 1) });
+    expect(f.state.gifts[hostedGiftId]).toMatchObject({ lock: { locked: true, cause: "take" } });
+    expect(f.state.holderByGift[hostedGiftId]).toEqual({ kind: "player", playerId: taker });
+    expect(f.state.round3!.turn).toBeUndefined();
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
+
+    const wrongCycleSample = structuredClone(f.events);
+    wrongCycleSample.find(event => event.data.trigger === "cycle-increase" && event.data.giftId === hostedGiftId)!.data.sample = 0;
+    expect(() => replayEvents(wrongCycleSample)).toThrow(/cycle increase did not match its random sample and lock formula/);
+  });
+
+  it.each(["Pass and Play", "host trade"] as const)("applies and replays odds carryover after a displaced player's %s", (choice) => {
+    const f = fixtureInRound3(4);
+    f.context.random = new SequenceRandom([0], 0.5);
+    f.command("DRAW_ROUND_3");
+    const scheduled = f.state.round3!.scheduledPlayerId!;
+    const displaced = f.state.round3!.pending[0]!;
+    const giftId = giftOfPlayer(f.state, displaced)!;
+    const gift = f.state.gifts[giftId]!;
+    if (gift.kind !== "ordinary" || !gift.lock) throw new Error("Expected an unlocked ordinary gift");
+    const { base, s, w } = gift.lock;
+
+    f.context.random = new SequenceRandom([0.999, 0], 0.5);
+    f.command("ROUND_3_TAKE", { target: { kind: "player", playerId: displaced } });
+    expect(f.state.round3!.turn!.actorId).toBe(displaced);
+    const current = f.state.round3!.turn!.currentOdds[giftId]!;
+    const cooled = turnCarryover(base, current, s, w);
+    expect(current).toBeGreaterThan(cooled);
+    expect(cooled).toBeGreaterThan(base);
+
+    const start = f.events.length;
+    const traded = choice === "host trade";
+    if (traded) f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } });
+    else f.command("PASS_AND_PLAY");
+    const endingEvents = f.events.slice(start);
+    const carryover = endingEvents.find(event => event.type === "LOCK_ODDS_CHANGED")!;
+
+    expect(f.state.phase).toBe("round3");
+    expect(f.state.round3!.turn).toBeUndefined();
+    expect(f.state.round3!.pending).toContain(displaced);
+    expect(giftOfPlayer(f.state, scheduled)).toBe(giftId);
+    expect(endingEvents.indexOf(carryover)).toBeLessThan(endingEvents.findIndex(event => event.type === "ROUND_3_TURN_ENDED"));
+    expect(carryover.data).toMatchObject({
+      giftId,
+      trigger: traded ? "host-trade-carryover" : "turn-carryover",
+      baseBefore: base,
+      currentBefore: current,
+      baseAfter: traded ? current : cooled,
+    });
+    const expected = buildReplayProjection(f.state);
+    expect(expected.lockState[giftId]!.base).toBe(traded ? current : cooled);
+    expect(replayEvents(f.events)).toEqual(expected);
+    const adjustedLedger = structuredClone(f.events);
+    const adjustedCarryover = adjustedLedger[f.events.indexOf(carryover)]!;
+    const adjustedCheckpoint = structuredClone(expected);
+    adjustedCarryover.data.trigger = traded ? "turn-carryover" : "host-trade-carryover";
+    adjustedCarryover.data.baseAfter = traded ? cooled : current;
+    adjustedCheckpoint.lockState[giftId]!.base = traded ? cooled : current;
+    adjustedLedger.at(-1)!.data.replay = adjustedCheckpoint;
+    if (traded) {
+      expect(replayEvents(adjustedLedger)).toEqual(adjustedCheckpoint);
+      const tampered = structuredClone(f.events);
+      tampered[f.events.indexOf(carryover)]!.data.baseAfter = cooled;
+      expect(() => replayEvents(tampered)).toThrow(/did not preserve the current lock odds/);
+    } else {
+      expect(() => replayEvents(adjustedLedger)).toThrow(/ends with a host trade/);
+    }
+  });
+
+  it("preserves the take's full odds gain before the cycle increase when the displaced player trades with the host", () => {
+    const f = fixtureInRound3(2);
+    f.context.random = new SequenceRandom([0], 0.5);
+    f.command("DRAW_ROUND_3");
+    const displaced = f.state.round3!.scheduledPlayerId!;
+    const takenGiftId = giftOfPlayer(f.state, displaced)!;
+    f.command("PASS_AND_PLAY");
+    f.command("DRAW_ROUND_3");
+    const scheduled = f.state.round3!.scheduledPlayerId!;
+    const hostBoundGiftId = giftOfPlayer(f.state, scheduled)!;
+    const before = buildReplayProjection(f.state).lockState;
+    expect(f.state.round3!.pending).toEqual([]);
+
+    f.context.random = new SequenceRandom([0.999, 0], 0.5);
+    f.command("ROUND_3_TAKE", { target: { kind: "player", playerId: displaced } });
+    expect(f.state.round3!.turn!.actorId).toBe(displaced);
+    const current = f.state.round3!.turn!.currentOdds[takenGiftId]!;
+    expect(current).toBeGreaterThan(before[takenGiftId]!.base);
+
+    const start = f.events.length;
+    f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } });
+    const updated = buildReplayProjection(f.state);
+    const expected = current + cycleIncrease(0.5, before[takenGiftId]!.factor, 1);
+    const outgoingOdds = before[hostBoundGiftId]!;
+    const outgoingAfterCycle = outgoingOdds.base + cycleIncrease(0.5, outgoingOdds.factor, 1);
+    const oddsChanges = f.events.slice(start).filter(event => event.type === "LOCK_ODDS_CHANGED").map(event => event.data);
+    expect(oddsChanges).toHaveLength(3);
+    expect(oddsChanges[0]).toMatchObject({ giftId: takenGiftId, trigger: "host-trade-carryover", baseAfter: current });
+    expect(oddsChanges).toContainEqual(expect.objectContaining({
+      giftId: takenGiftId, trigger: "cycle-increase", cycle: 1, before: current, after: expected,
+    }));
+    expect(oddsChanges).toContainEqual(expect.objectContaining({
+      giftId: hostBoundGiftId, trigger: "cycle-increase", cycle: 1, before: outgoingOdds.base, after: outgoingAfterCycle,
+    }));
+    expect(updated.lockState[takenGiftId]!.base).toBe(expected);
+    expect(updated.holders[hostBoundGiftId]).toEqual({ kind: "host", slotId: "host-a" });
+    expect(updated.lockState[hostBoundGiftId]!.base).toBe(outgoingAfterCycle);
+    expect(f.state.round3!.cycle).toBe(2);
+    expect(replayEvents(f.events)).toEqual(updated);
+  });
+
+  it("keeps a prior take gain on an outgoing gift when the current actor trades with the host", () => {
+    const f = fixtureInRound3(3);
+    f.context.random = new SequenceRandom([0], 0.5);
+    f.command("DRAW_ROUND_3");
+    const turn = f.state.round3!.turn!;
+    const giftId = giftOfPlayer(f.state, turn.actorId)!;
+    const gift = f.state.gifts[giftId]!;
+    if (gift.kind !== "ordinary" || !gift.lock) throw new Error("Expected a gift for the host table");
+    const base = gift.lock.base;
+    const current = base + takeIncrease(0.5, gift.lock.factor, 1, 1);
+    // All live chains currently hand this gift off passively. Set a prior take gain directly to exercise carryover by holder kind.
+    turn.successfulSwaps = 1;
+    turn.giftTakeCounts[giftId] = 1;
+    turn.currentOdds[giftId] = current;
+
+    const start = f.events.length;
+    f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } });
+    expect(f.state.holderByGift[giftId]).toEqual({ kind: "host", slotId: "host-a" });
+    expect(f.state.gifts[giftId]).toMatchObject({ lock: { base: current, locked: false } });
+    expect(f.events.slice(start).find(event => event.type === "LOCK_ODDS_CHANGED")?.data).toMatchObject({
+      giftId, trigger: "host-trade-carryover", baseBefore: base, currentBefore: current, baseAfter: current,
+    });
+  });
+
+  it("finishes through take locks or cycle locks if ordinary holders keep trading with the host", () => {
+    const f = fixtureInRound3(4);
+    for (const slotId of ["host-a", "host-b"] as const) {
+      f.context.random = new SequenceRandom([0], 0.5);
+      f.command("DRAW_ROUND_3");
+      f.command("ROUND_3_TAKE", { target: { kind: "host", slotId } });
+    }
+    const fastGift = giftOfPlayer(f.state, f.playerIds[2]!)!;
+    f.context.random = {
+      next: (label) => label.startsWith("cycle-increase:") && label.endsWith(`:${fastGift}`) ? 0.99 : 0,
+    };
+    const start = f.events.length;
+    for (let turn = 0; turn < 120 && f.state.phase === "round3"; turn += 1) {
+      f.command("DRAW_ROUND_3");
+      const actor = f.state.round3!.scheduledPlayerId!;
+      const gift = f.state.gifts[giftOfPlayer(f.state, actor)!];
+      if (gift.kind === "ordinary") f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-a" } });
+      else f.command("PASS_AND_PLAY");
+    }
+
+    expect(f.state.phase).toBe("reveal");
+    expect(f.state.pool.status).toBe("frozen");
+    const recent = f.events.slice(start);
+    expect(recent.filter(event => event.type === "SWAP_COMPLETED").length).toBeGreaterThan(2);
+    expect(recent.filter(event => event.type === "LOCK_ODDS_CHANGED" && event.data.trigger === "cycle-increase").length).toBeGreaterThan(2);
+    const causes = recent.filter(event => event.type === "GIFT_LOCKED").map(event => event.data.cause);
+    expect(causes).toHaveLength(2);
+    expect(causes.every(cause => cause === "take" || cause === "cycle")).toBe(true);
+    expect(replayEvents(f.events)).toEqual(buildReplayProjection(f.state));
   });
 
   it("marks tied pool favorites without exposing individual ballots in public or other-player projections", () => {
@@ -732,8 +1191,8 @@ describe("ELEPHANT+ engine full flow", () => {
   });
 
   it("reveals a Mystery Box privately to its current holder before public reveal", () => {
-    const f = fixtureInRound3(3);
-    const [first, second, third] = f.playerIds as [string, string, string];
+    const f = fixtureInRound3(4);
+    const [first, second, third, fourth] = f.playerIds as [string, string, string, string];
     const seatSnapshot = (id: string) => playerSnapshot(f.state, id, f.clock.now(), {
       photoRevisions: [], feedbackSubmitted: false, joinUrl: "https://example.test/?game=ELPHNT",
     });
@@ -764,6 +1223,13 @@ describe("ELEPHANT+ engine full flow", () => {
     f.context.random = new SequenceRandom([0], 0.5);
     f.command("DRAW_ROUND_3");
     f.command("ROUND_3_TAKE", { target: { kind: "host", slotId: "host-b" } });
+    expect(f.state.phase).toBe("round3");
+    expect(f.state.players[fourth]!.status).toBe("trading");
+    expect(seatSnapshot(third)).toHaveProperty("player.currentMysteryBox", { color: "blue", contents: "good" });
+
+    f.command("DRAW_ROUND_3");
+    expect(f.state.round3!.scheduledPlayerId).toBe(fourth);
+    f.command("PASS_AND_LOCK");
     expect(f.state.phase).toBe("reveal");
     expect(seatSnapshot(third)).toHaveProperty("player.currentMysteryBox", { color: "blue", contents: "good" });
     f.command("REVEAL_BOXES");
@@ -817,14 +1283,14 @@ describe("ELEPHANT+ engine full flow", () => {
 
   it("closes on the last ordinary lock, rejects late bets, reveals a host-held zonk, and replays the final result", () => {
     const f = fixtureInRound3(2);
-    while (f.state.phase === "round3") {
-      if (!f.state.round3!.turn) {
-        f.context.random = new SequenceRandom([0], 0.5);
-        f.command("DRAW_ROUND_3");
-      }
-      f.command("PASS_AND_LOCK");
-    }
+    f.command("DRAW_ROUND_3");
+    f.command("PASS_AND_LOCK");
+    expect(f.state.phase).toBe("round3");
+    expect(f.state.pool.status).toBe("open");
+    f.command("DRAW_ROUND_3");
+    f.command("PASS_AND_LOCK");
     expect(f.state.phase).toBe("reveal");
+    expect(f.events.filter(event => event.type === "GIFT_LOCKED").map(event => event.data.cause)).toEqual(["pass", "pass"]);
     const player = f.playerIds[0]!;
     const slot = f.state.pool.slotsByPlayer[player]![0]!;
     expect(() => applyPoolCommand(f.state, {

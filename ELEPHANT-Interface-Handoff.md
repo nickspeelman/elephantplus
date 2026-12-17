@@ -70,6 +70,8 @@ Example: Maya tries to take Lee’s lamp. On a defensive offer the host reads �
 
 Design for reading across a room. In the resting view give the most space to **who decides now**, their pronouns and what they are deciding. Below that, show the gift and counterpart when relevant. Show the public order in Rounds 1 and 2 and make the next scheduled name easy to spot.
 
+During play, the host can select **Open gift board** to overlay an alphabetical list of gifts, holders and current lock odds. The rejoin QR stays visible. **Close gift board** or the next committed game action restores the live view. In Round 2 the room announces shield moves on voluntary passes. A forced end keeps the current shield in place. Keep locked players readable in the directory with a muted row and a Locked label. In Round 3 the gift directories show host-table gifts as available. The host’s move picker uses the current player’s legal targets.
+
 For a take, stage the public sequence: attempted gift and holder → defensive odds and roll outcome → holder’s decision if offered → swap or block → changed odds or lock → next decision-maker. Use large before/after values for a taken gift and a short reveal for a defensive lock, take lock or cycle lock. Show a missed roll as clearly as a successful one. For routine cooldowns and cycle increases refresh the board quietly. Announce actual cycle locks. This gives visible action-specific odds changes drama while preserving the unannounced cycle increase. At the final host cue reveal the boxes and pool outcome.
 
 Animate committed server events once in sequence. Animations must never generate a roll, change the game, delay a host command or leave the room calling on the wrong person. Shorten or skip queued effects when a newer prompt needs attention. A reconnect loads the current call without replaying old reveals. Offer a reduced-motion presentation with the same text and outcome.
@@ -82,7 +84,7 @@ Serve the player and host frontends, including the host’s presentation window,
 
 Proposed deployment uses sibling HTTPS custom domains for Pages and the API. Give host and player sessions distinct persistent, opaque, host-only Secure/HttpOnly cookies on the API domain. Scope privileges separately even if the host also opens a player or display tab. Use explicit credentialed requests, an exact allowed frontend origin, and CSRF protection for authenticated writes. Keep player sessions valid through the party and browser restarts. Ordinary expiry, cookie loss and device changes use the same recovery flow.
 
-Produce role-specific projections on the server. Private picks are visible to their owner. Keep sealed box identities out of room and player snapshots until the public reveal; players can privately inspect the physical box they receive. Separate restricted game-close data from the public reveal event.
+Produce role-specific projections on the server. Private picks are visible to their owner. Before the public reveal, a player sees a Mystery Box’s contents in the app only while they hold that box. Public snapshots and events omit the contents until reveal. Separate restricted game-close data from the public reveal event.
 
 ### Recovering a player’s seat
 
@@ -92,7 +94,7 @@ Produce role-specific projections on the server. Private picks are visible to th
 
 ### Player and gift thumbnails
 
-Store one JPEG thumbnail per seat in D1. The phone crops and resizes photos, and the Worker validates and strips source metadata. Snapshots and live updates carry photo revisions and presence flags. Fetch image bytes for new revisions, and forward the thumbnails from the console to the room board locally. Keep image bytes out of transaction logs and analysis exports.
+Store one thumbnail per seat in D1. The phone crops and resizes photos, and the Worker validates and strips source metadata. Player profiles accept JPEG or animated GIF. Snapshots and live updates carry photo revisions and presence flags. Fetch image bytes for new revisions, and forward the thumbnails from the console to the room board locally. Keep image bytes out of transaction logs and analysis exports.
 
 Store one JPEG thumbnail per ordinary gift. Authorize the upload against the current holder and open gift ID. A photo change updates the directory without advancing play or counting as a gift decision.
 

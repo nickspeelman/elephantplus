@@ -17,6 +17,7 @@ export type BoardTakeStage = TakeStageBase & (
   | { kind: "roll-result" }
   | { kind: "offer"; defenderName: string }
   | { kind: "swap-allowed"; defenderName: string }
+  | { kind: "host-trade" }
   | { kind: "increase"; beforePercent: number; afterPercent: number; increasePoints?: number; increaseRange?: IncreaseRange }
   | { kind: "odds"; afterPercent: number }
   | { kind: "locked"; cause: "take" | "defensive" | "cycle" | "pass"; holderName: string }
@@ -58,8 +59,10 @@ export function getRoomTakeStages(snapshot: NormalizedSnapshot, events: readonly
           stages.push({ kind: "swap-allowed", key, giftName, defenderName: names.get(text(data.defenderId)) ?? "The holder" });
         }
         break;
-      case "LOCK_ODDS_CHANGED":
-        if (data.trigger === "successful-player-take" && event.beforeOdds !== undefined && event.afterOdds !== undefined) {
+      case "LOCK_ODDS_CHANGED": {
+        const hostTrade = data.trigger === "successful-host-take";
+        if ((data.trigger === "successful-player-take" || hostTrade) && event.beforeOdds !== undefined && event.afterOdds !== undefined) {
+          if (hostTrade) stages.push({ kind: "host-trade", key: `${key}:trade`, giftName });
           const increasePoints = typeof data.increase === "number" && Number.isFinite(data.increase)
             ? data.increase : undefined;
           const increase = increasePoints ?? event.afterOdds - event.beforeOdds;
@@ -78,6 +81,7 @@ export function getRoomTakeStages(snapshot: NormalizedSnapshot, events: readonly
           stages.push({ kind: "odds", key: `${key}:result`, giftName, afterPercent: event.afterOdds });
         }
         break;
+      }
       case "GIFT_LOCKED": {
         const cause = data.cause;
         if (cause === "take" || cause === "defensive" || cause === "cycle" || cause === "pass") {
@@ -97,13 +101,13 @@ function displayPercent(value: number): string {
 const oddsFrameMs = 100;
 const previewFractions = [0.15, 0.79, 0.34, 0.92, 0.52, 0.07, 0.65, 0.41, 0.87, 0.24];
 
-function displayedPreview(range: IncreaseRange, now: number, committedPoints: number): string {
+function displayedPreview(range: IncreaseRange, now: number, committedPoints: number): string | undefined {
   const first = Math.ceil(range.min * 10);
   const last = Math.floor(range.max * 10);
-  if (first > last) return String(range.min);
+  if (first >= last) return undefined;
   const frame = Math.floor(now / oddsFrameMs) % previewFractions.length;
   let preview = first + Math.floor(previewFractions[frame]! * (last - first + 1));
-  if (first < last && (preview / 10).toFixed(1) === committedPoints.toFixed(1)) {
+  if ((preview / 10).toFixed(1) === committedPoints.toFixed(1)) {
     preview += preview === last ? -1 : 1;
   }
   return (preview / 10).toFixed(1);
@@ -112,7 +116,7 @@ function displayedPreview(range: IncreaseRange, now: number, committedPoints: nu
 function IncreaseCopy({ stage, animationEndsAt }: { stage: TakeIncreaseStage; animationEndsAt?: number }) {
   const [now, setNow] = useState(() => Date.now());
   const range = stage.increaseRange;
-  const deadline = range && typeof animationEndsAt === "number" && Number.isFinite(animationEndsAt) ? animationEndsAt : undefined;
+  const deadline = typeof animationEndsAt === "number" && Number.isFinite(animationEndsAt) ? animationEndsAt : undefined;
   useEffect(() => {
     if (deadline === undefined) return;
     const current = Date.now();
@@ -129,8 +133,9 @@ function IncreaseCopy({ stage, animationEndsAt }: { stage: TakeIncreaseStage; an
     };
   }, [deadline]);
 
-  const rolling = range && deadline !== undefined && now < deadline;
+  const rolling = deadline !== undefined && now < deadline;
   const increase = stage.increasePoints ?? stage.afterPercent - stage.beforePercent;
+  const preview = rolling && range ? displayedPreview(range, now, increase) : undefined;
   return (
     <>
       <p className="board-take__gift">{stage.giftName}</p>
@@ -138,10 +143,12 @@ function IncreaseCopy({ stage, animationEndsAt }: { stage: TakeIncreaseStage; an
         <strong className="board-take__title">{rolling ? "Rolling the odds increase" : "Lock odds"}</strong>
         {rolling ? (
           <span className="board-take__increase board-take__increase-preview" aria-hidden="true" data-room-odds-roll="rolling">
-            +{displayedPreview(range, now, increase)} percentage points
+            {preview === undefined
+              ? <span className="board-take__increase-pulse"><span /><span /><span /></span>
+              : <>+{preview} percentage points</>}
           </span>
         ) : (
-          <span className="board-take__increase" data-room-odds-roll="settled">+{increase.toFixed(1)} percentage points</span>
+          <span className="board-take__increase" data-room-odds-roll="settled">{increase > 0 ? "+" : ""}{increase.toFixed(1)} percentage points</span>
         )}
       </div>
     </>
@@ -179,6 +186,14 @@ function StageCopy({ stage, animationEndsAt }: { stage: BoardTakeStage; animatio
           <p className="board-take__gift">{stage.giftName}</p>
           <strong className="board-take__title">Swap allowed</strong>
           <p className="board-take__detail">{stage.defenderName} allowed the swap.</p>
+        </>
+      );
+    case "host-trade":
+      return (
+        <>
+          <p className="board-take__gift">{stage.giftName}</p>
+          <strong className="board-take__title">Host trade complete</strong>
+          <p className="board-take__detail">The turn ends here.</p>
         </>
       );
     case "increase":

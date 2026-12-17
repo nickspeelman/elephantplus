@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { PROFILE_GIF_MIME } from "../shared/profile-gif";
 import { apiUrl } from "./api";
+import { isGifDataUrl } from "./images";
 import type { NormalizedSnapshot } from "./model";
 
 export type PhotoData = Record<string, string>;
@@ -53,9 +55,11 @@ export function usePhotoData(snapshot: NormalizedSnapshot | undefined, role: "ho
           });
           return;
         }
-        if (!response.ok || response.headers.get("Content-Type") !== "image/jpeg") return;
+        const type = response.headers.get("Content-Type");
+        const gif = type === PROFILE_GIF_MIME && photo.key.startsWith("player:");
+        if (!response.ok || (type !== "image/jpeg" && !gif)) return;
         const value = await toDataUrl(await response.blob());
-        if (controller.signal.aborted || !value.startsWith("data:image/jpeg;base64,/9j/")) return;
+        if (controller.signal.aborted || !(gif ? isGifDataUrl(value) : value.startsWith("data:image/jpeg;base64,/9j/"))) return;
         loaded.current[photo.key] = photo.revision;
         setData((current) => ({ ...current, [photo.key]: value }));
       } catch (reason) {

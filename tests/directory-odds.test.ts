@@ -87,6 +87,24 @@ describe("shared directory odds", () => {
     expect(markupFor(createElement(PlayerStatusControl, { ...control, phase: "round3" }))).toContain("Still trading");
   });
 
+  it("greys a locked player without removing their gift link or draw status", () => {
+    const locked = player({ status: "locked", giftId: "g1", giftName: "Lamp", drawStatus: "out-of-draw" });
+    const trading = player({ id: "p2", name: "Lee", drawStatus: "awaiting-draw", drawWeight: 1 });
+    const markup = markupFor(createElement(PlayerRows, {
+      players: [locked, trading],
+      heldGifts: [gift({ state: "Locked" })],
+      phase: "round3",
+      ownPlayerId: locked.id,
+      onGiftSelect: () => {},
+    }));
+
+    expect(markup).toContain('class="player-row is-you is-locked"');
+    expect(markup).toContain('class="player-row"');
+    expect(markup).toContain('<button class="row-link" type="button">Lamp</button>');
+    expect(textFor(markup)).toContain("Locked · out of the draw");
+    expect(textFor(markup)).toContain("Awaiting draw");
+  });
+
   it("renders authoritative defensive and conditional take odds compactly", () => {
     const markup = markupFor(createElement(GiftRows, { gifts: [gift({
       lockOdds: 4.7,
@@ -115,6 +133,17 @@ describe("shared directory odds", () => {
     expect(textFor(offered)).toContain("0.0% Take Lock");
   });
 
+  it("shows base and take lock odds for a host gift without a defensive roll", () => {
+    const markup = markupFor(createElement(GiftRows, {
+      gifts: [gift({ holderId: undefined, holderName: "Host", holderKind: "host", lockOdds: 100, takeLockOdds: 100 })],
+      phase: "round3",
+      selectable: true,
+    }));
+    expect(textFor(markup)).toContain("100.0% Base Lock Odds");
+    expect(textFor(markup)).toContain("100.0% Take Lock");
+    expect(textFor(markup)).not.toContain("Defensive Lock");
+  });
+
   it("keeps selectable target info outside the target button", () => {
     const markup = markupFor(createElement(GiftRows, {
       gifts: [gift({ defensiveLockOdds: 4.7, takeLockOdds: 0 })],
@@ -136,7 +165,7 @@ describe("shared directory odds", () => {
       phase: "round2",
     }));
     expect(markup).toContain("status-chip--unavailable\">Unavailable</span>");
-    expect(markup).toContain('class="gift-shield" role="img" aria-label="Shielded until another player passes."');
+    expect(markup).toContain('class="gift-shield" role="img" aria-label="Shielded until someone chooses to pass or Round 2 ends."');
     expect(markup).not.toContain('class="unavailable"');
   });
 

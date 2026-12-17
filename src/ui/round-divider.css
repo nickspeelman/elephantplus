@@ -99,6 +99,26 @@
 .round-divider--presentation h1 { font-size: clamp(5.5rem, 15vw, 14rem); }
 .round-divider--presentation .round-divider__name { font-size: clamp(1.8rem, 4vw, 4rem); }
 
+.round-divider--initiative { padding-block: clamp(1rem, 4vh, 2.5rem); }
+.round-divider--initiative .round-divider__content { max-width: 68rem; }
+.round-divider--initiative h1 { font-size: clamp(4.25rem, min(13vw, 18vh), 13rem); }
+.round-divider--initiative .round-divider__name { font-size: clamp(1.35rem, min(3vw, 5vh), 3rem); }
+
+.round-divider__pass-notes {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(1rem, 3vw, 2.5rem);
+  max-width: none;
+  font-size: clamp(1rem, 1.65vw, 1.5rem);
+  line-height: 1.35;
+}
+
+.round-divider__pass-notes p { margin: 0; }
+.round-divider__pass-notes strong { display: block; margin-bottom: 0.35rem; color: var(--ink); }
+
+@media (max-width: 44rem) {
+  .round-divider__pass-notes { grid-template-columns: 1fr; gap: 0.7rem; max-width: 26rem; }
+}
+
 @media (max-width: 480px) {
   .round-divider { min-height: 65vh; padding: 1.25rem 0.9rem; }
   .round-divider h1 { font-size: clamp(3.4rem, 20vw, 5.2rem); }

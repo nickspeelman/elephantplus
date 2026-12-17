@@ -144,11 +144,19 @@ The room board shows the full order in Rounds 1 and 2, including token balances 
 
 The defensive lock roll reveals its result after two seconds and waits. If it hits, record **Lock** or **Allow swap**. After a successful take, click **Show lock odds change** to spin through possible increases for two seconds and show the actual change. Click **Show new odds** to reveal the resulting percentage.
 
+Every ordinary gift starts Round 3 at 40% lock odds or less. A gift that nobody actively took in Round 2 starts 10 percentage points above the lowest odds calculated by the regular formula, up to the same 40% ceiling. **Take Lock** is the chance a successful swap locks the gift immediately. A 0% **Take Lock** chance can still come with a nonzero **Defensive Lock** chance and an odds increase.
+
+In Round 3, choose an eligible gift under **Host table**, then click **Trade with host**. The player’s gift takes that spot on the table and the turn ends. A player holding a Mystery Box can trade with another player or pass and play. Trading ends when every player has a locked gift or holds a Mystery Box.
+
+A host trade skips the defensive roll. An ordinary gift taken from the table gains lock odds and locks with its new holder if it reaches 100%. Unlocked gifts keep the turn’s full gains when a host trade ends the turn. At the end of a full pass through initiative, all unlocked ordinary gifts gain base lock odds, including gifts on the host table. A host-table gift at 100% stays available and locks when a player takes it.
+
 Use **Undo last action** to correct the most recent recorded opening, swap, take, pass, or defensive decision. The room returns to the prior decision, and the export keeps the original action and the correction. After you reveal the Mystery Boxes, their results stay public. Players can submit the optional survey from their original room link after you close a game they started, using the browser they joined with.
 
 If a player closes the tab, have them scan the room QR again. It opens their seat if the browser still has its session. Otherwise, use **Rejoin codes** on the host console, pick their name, and either send the short link or read the three four-letter words to them. On their phone, they can enter the words on the rejoin screen. The words and link are two ways to use the same single-use credential.
 
 A player holding an opened ordinary gift without a photo can tap the gift on their phone to add one. The photo stays with the gift through later swaps.
+
+For a profile photo, players can choose a still image or a GIF in the lobby or under **More → Profile**. Both use the circular crop. Animated profiles keep up to six seconds of motion. The app resizes the GIF to fit the upload limit and shows initials for animated profiles on devices with reduced motion enabled.
 
 Use **Rename a player** in the lobby or the host’s Players tab, and **Rename a gift** in the Gifts tab after that gift is opened. Use **Remove player** in the host toolbar if someone leaves. Their held gift moves to the host for Round 3 trades. The Zonk pool winner chooses from the original two host slots.
 
@@ -164,6 +172,6 @@ Use **Close and open new game** and type `New Game` to start another lobby. The 
 
 ## Cloudflare Free budget
 
-Healthy sockets replace timed board polling. A 20-phone party falls back to at most about 9,600 timed snapshots over two hours if the phones stay visible and disconnected throughout. The normal path uses a snapshot at startup or wake, authenticated writes, and a game-scoped broadcast per committed public change. The room window adds zero backend requests. Check deployed request counts, Durable Object duration, and D1 reads and writes against the account’s Free tier limits. [Durable Object pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/), [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/), [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/).
+Healthy sockets replace timed board polling. A 20-phone party falls back to at most about 9,600 timed snapshots over two hours if the phones stay visible and disconnected throughout. The normal path uses a snapshot at startup or wake, authenticated writes, and one game-scoped broadcast per committed public change. The room window adds zero backend requests. Check deployed request counts, Durable Object duration, and D1 reads and writes against the account’s Free tier limits. [Durable Object pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/), [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/), [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/).
 
 Implementation defaults and their rationale are recorded in [docs/DECISIONS.md](docs/DECISIONS.md). The three handoff files in the repository remain the rules and interface authority.

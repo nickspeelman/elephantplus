@@ -32,6 +32,7 @@ import {
 import {
   asArray,
   asRecord,
+  compareGiftNames,
   normalizePublicEvent,
   normalizeSnapshot,
   pick,
@@ -63,7 +64,7 @@ interface RoomPresentation {
 }
 
 function stageDeadline(stage: RoomPresentationStage | undefined): number | undefined {
-  if (stage?.kind === "roll" || (stage?.kind === "increase" && stage.increaseRange)) return Date.now() + ROOM_ROLL_DURATION_MS[stage.kind];
+  if (stage?.kind === "roll" || stage?.kind === "increase") return Date.now() + ROOM_ROLL_DURATION_MS[stage.kind];
 }
 
 function restorePresentation(snapshot: NormalizedSnapshot): RoomPresentation | undefined {
@@ -81,6 +82,10 @@ function snapshotFrom(value: unknown): NormalizedSnapshot {
 function matchesHostSearch(query: string, ...fields: (string | undefined)[]): boolean {
   const term = query.trim().toLocaleLowerCase();
   return !term || fields.some((field) => field?.toLocaleLowerCase().includes(term));
+}
+
+function isWrappedGift(gift: GiftView): boolean {
+  return gift.holderKind === "wrapped" || /^(?:wrapped|unopened)\b/i.test(gift.state);
 }
 
 function Login({ onSignedIn }: { onSignedIn: () => void }) {
@@ -430,7 +435,8 @@ function HostActionPanel({ snapshot, send, exportGame, presentation, onPresentat
   const animationPrompt = rolling ? `Rolling for a defensive lock on ${currentStage.giftName}…`
     : currentStage?.kind === "roll-result" && nextStage?.kind === "increase" ? "No defensive lock. The swap goes through."
       : currentStage?.kind === "swap-allowed" ? `${currentStage.defenderName} allowed the swap.`
-        : currentStage?.kind === "increase" ? `Lock odds for ${currentStage.giftName}` : undefined;
+        : currentStage?.kind === "host-trade" ? "Host trade complete. The turn ends here."
+          : currentStage?.kind === "increase" ? `Lock odds for ${currentStage.giftName}` : undefined;
   const pending = snapshot.pendingDefense;
   const decisionId = (pending && text(pick(pending, "defenderId", "playerId", "holderId"))) || snapshot.decisionPlayerId;
   const decision = snapshot.players.find((player) => player.id === decisionId);
@@ -445,7 +451,12 @@ function HostActionPanel({ snapshot, send, exportGame, presentation, onPresentat
       : snapshot.prompt);
   const giftsById = new Map(snapshot.gifts.map((gift) => [gift.id, gift]));
   const legalTargets = snapshot.legalTargets.map((target) => ({ ...target, photoUrl: giftsById.get(target.id)?.photoUrl ?? target.photoUrl }));
-  const visibleTargets = legalTargets.filter((gift) => matchesHostSearch(targetQuery, gift.name, gift.holderName));
+  const visibleTargets = legalTargets.filter((gift) => matchesHostSearch(targetQuery, gift.name, gift.holderName)).sort(compareGiftNames);
+  const hostTargets = visibleTargets.filter((gift) => gift.holderKind === "host");
+  const playerTargets = visibleTargets.filter((gift) => gift.holderKind !== "host");
+  const selectedHostGift = selected?.holderKind === "host";
+  const actingPlayerHasBox = phase === "round3" && decisionId !== undefined
+    && snapshot.gifts.some((gift) => gift.isBox && gift.holderId === decisionId);
   const isSwap = phase === "round2" && allows("ROUND_2_SWAP");
   const isTake = phase === "round3" && allows("ROUND_3_TAKE");
   const reveal = snapshot.revealed ? settlementView(snapshot) : undefined;
@@ -467,9 +478,8 @@ function HostActionPanel({ snapshot, send, exportGame, presentation, onPresentat
     try { await send(type, payload); } catch { /* The console displays the server error. */ } finally { setBusy(false); }
   }
 
-  const openingAvailable = snapshot.gifts.filter((gift) =>
-    gift.holderKind === "wrapped" || /wrapped|unopened/i.test(gift.state),
-  );
+  const openingAvailable = snapshot.gifts.filter(isWrappedGift).sort(compareGiftNames);
+  const hostPrizes = snapshot.gifts.filter((gift) => gift.holderSlotId === "host-a" || gift.holderSlotId === "host-b").sort(compareGiftNames);
   return (
     <Panel className="host-action-panel">
       <header className="host-prompt" aria-live="polite" aria-atomic="true">
@@ -539,27 +549,39 @@ function HostActionPanel({ snapshot, send, exportGame, presentation, onPresentat
           <div className="host-decision-workspace">
             <div className="decision-buttons">
               {isSwap && <button className="button button--primary button--large" type="button" onClick={() => act("ROUND_2_SWAP", { targetGiftId: selected?.id })} disabled={busy || !selected}>Swap</button>}
-              {isTake && <button className="button button--primary button--large" type="button" onClick={() => act("ROUND_3_TAKE", { targetGiftId: selected?.id })} disabled={busy || !selected}>Take</button>}
+              {isTake && <button className="button button--primary button--large" type="button" onClick={() => act("ROUND_3_TAKE", { targetGiftId: selected?.id })} disabled={busy || !selected}>{selectedHostGift ? "Trade with host" : "Take"}</button>}
               {phase === "round2" && allows("ROUND_2_PASS") && <button className={`button button--large${isSwap ? "" : " button--primary"}`} type="button" onClick={() => act("ROUND_2_PASS")} disabled={busy}>Pass</button>}
               {phase === "round3" && allows("PASS_AND_LOCK") && <button className="button button--large" type="button" onClick={() => act("PASS_AND_LOCK")} disabled={busy}>Pass and lock</button>}
               {phase === "round3" && allows("PASS_AND_PLAY") && <button className={`button button--large${isTake || allows("PASS_AND_LOCK") ? "" : " button--primary"}`} type="button" onClick={() => act("PASS_AND_PLAY")} disabled={busy}>Pass and play</button>}
             </div>
+            {actingPlayerHasBox && <p className="host-targets__hint">A Mystery Box stays in play. Its holder can trade with another player or pass and play.</p>}
             {(isSwap || isTake) && (
               <div className="host-targets">
                 <div className="host-targets__header">
                   <h3>{selected ? `Selected: ${selected.name}` : `Choose a gift to ${isSwap ? "swap for" : "take"}`}</h3>
                   {legalTargets.length > 5 && <SearchBox value={targetQuery} onChange={setTargetQuery} placeholder="Find an eligible gift" />}
                 </div>
-                {visibleTargets.length ? (
-                  <div className="host-scroll host-scroll--targets"><GiftRows gifts={visibleTargets} phase={snapshot.phase} selectable selected={selected?.id} onSelect={setSelected} /></div>
-                ) : <p className="empty-copy">No eligible gifts match your search.</p>}
+                {hostTargets.length > 0 && (
+                  <section className="host-table-targets" aria-label="Host table">
+                    <h4>Host table</h4>
+                    <p className="host-targets__hint">Trading with the host ends the current turn. An ordinary gift taken from the host gains lock odds and can trigger a take lock. Unlocked gifts keep the turn’s full gains.</p>
+                    <GiftRows gifts={hostTargets} phase={snapshot.phase} selectable selected={selected?.id} onSelect={setSelected} />
+                  </section>
+                )}
+                {playerTargets.length > 0 && (
+                  <section className="host-player-targets" aria-label="Player gifts">
+                    {hostTargets.length > 0 && <h4>Players’ gifts</h4>}
+                    <div className="host-scroll host-scroll--targets"><GiftRows gifts={playerTargets} phase={snapshot.phase} selectable selected={selected?.id} onSelect={setSelected} /></div>
+                  </section>
+                )}
+                {!visibleTargets.length && <p className="empty-copy">No eligible gifts match your search.</p>}
               </div>
             )}
           </div>
         ) : phase.includes("reveal") || phase.includes("settlement") ? (
           <div className="decision-buttons">
             {!snapshot.revealed && <button className="button button--primary button--large" type="button" onClick={() => act("REVEAL_BOXES")} disabled={busy}>Reveal Red and Blue</button>}
-            {snapshot.revealed && allows("CHOOSE_HOST_PRIZE") && snapshot.gifts.filter((gift) => gift.holderSlotId === "host-a" || gift.holderSlotId === "host-b").map((gift) => (
+            {snapshot.revealed && allows("CHOOSE_HOST_PRIZE") && hostPrizes.map((gift) => (
               <button className="button button--large" type="button" key={gift.holderSlotId} onClick={() => act("CHOOSE_HOST_PRIZE", { slotId: gift.holderSlotId })} disabled={busy}>
                 Award {gift.name}
               </button>
@@ -639,7 +661,9 @@ function HostGame({
   const playerResults = filterPlayers(snapshot.players, snapshot.phase, playerStatus)
     .filter((player) => matchesHostSearch(playerQuery, player.name, player.pronouns, player.giftName));
   const giftResults = filterGifts(snapshot.gifts, snapshot.phase, giftStatus)
-    .filter((gift) => matchesHostSearch(giftQuery, gift.name, gift.holderName));
+    .filter((gift) => matchesHostSearch(giftQuery, gift.name, gift.holderName))
+    .sort(compareGiftNames);
+  const renameableGifts = snapshot.gifts.filter((gift) => !gift.isBox && !isWrappedGift(gift)).sort(compareGiftNames);
 
   function moveTab(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const count = tabs.length;
@@ -697,7 +721,7 @@ function HostGame({
           <div className="host-tab-panel" role="tabpanel" id={`${tabId}-gifts-panel`} aria-labelledby={`${tabId}-gifts`} hidden={activeTab !== "gifts"}>
             <SearchBox value={giftQuery} onChange={setGiftQuery} placeholder="Find a gift or holder" />
             <GiftStatusControl value={giftStatus} onChange={setGiftStatus} />
-            <HostNameEditor kind="gift" entries={snapshot.gifts.filter((gift) => !gift.isBox && gift.holderKind !== "wrapped")} send={send} />
+            <HostNameEditor kind="gift" entries={renameableGifts} send={send} />
             <div className="host-scroll host-scroll--reference">
               {giftResults.length ? (
                 <GiftRows gifts={giftResults} phase={snapshot.phase} onHolderSelect={(gift) => {
@@ -749,6 +773,8 @@ export default function HostApp() {
   const [refreshing, setRefreshing] = useState(false);
   const [lastChecked, setLastChecked] = useState<number>();
   const [presentation, setPresentation] = useState<RoomPresentation>();
+  const [giftBoardOpen, setGiftBoardOpen] = useState(false);
+  const giftBoardOpenRef = useRef(false);
   const presentationRef = useRef<RoomPresentation | undefined>(undefined);
   const channelRef = useRef<BroadcastChannel | undefined>(undefined);
   const sourceRef = useRef<unknown>(undefined);
@@ -760,6 +786,11 @@ export default function HostApp() {
   const replacementRef = useRef<{ gameId: string; id: string } | undefined>(undefined);
   const gameId = snapshot?.id;
   const previousGameId = gameId ? localStorage.getItem(previousGameKey(gameId)) : null;
+
+  const showGiftBoard = useCallback((open: boolean) => {
+    giftBoardOpenRef.current = open;
+    setGiftBoardOpen(open);
+  }, []);
 
   const savePresentation = useCallback((id: string, value: RoomPresentation | undefined) => {
     presentationRef.current = value;
@@ -780,6 +811,7 @@ export default function HostApp() {
       || (revision !== undefined && previousRevision !== undefined && revision < previousRevision)
     )) return;
     if (previous?.id !== next.id || previous.version !== next.version || next.archived !== previous.archived) {
+      showGiftBoard(false);
       const events = asArray(pick(asRecord(value), "publicEvents", "events")).map(normalizePublicEvent);
       const stages: RoomPresentationStage[] = getRoomTakeStages(next, events);
       if (next.phase === "round3" && previous?.id === next.id && previous.round3Cycle
@@ -801,7 +833,7 @@ export default function HostApp() {
     setLastChecked(Date.now());
     setAuthenticated(true);
     if (next.id) localStorage.setItem(LAST_GAME_KEY, next.id);
-  }, [savePresentation]);
+  }, [savePresentation, showGiftBoard]);
 
   const advancePresentation = useCallback((skip = false) => {
     const current = presentationRef.current;
@@ -903,6 +935,7 @@ export default function HostApp() {
           gameId,
           replacement: true,
           snapshot: { ...asRecord(publicBoardFromResponse(boardSourceRef.current)), photoData: photoDataRef.current },
+          giftBoardOpen: giftBoardOpenRef.current,
           takeStage: presentationRef.current?.stages[presentationRef.current.index],
           takeStageEndsAt: presentationRef.current?.stageEndsAt,
         });
@@ -925,13 +958,14 @@ export default function HostApp() {
       gameId,
       replacement: false,
       snapshot: { ...asRecord(publicBoardFromResponse(boardSource)), photoData: boardPhotoData },
+      giftBoardOpen,
       takeStage: presentation?.stages[presentation.index],
       takeStageEndsAt: presentation?.stageEndsAt,
     });
     const root = asRecord(source);
     const publicEvents = asArray(pick(root, "publicEvents", "events"));
     if (publicEvents.length) channelRef.current.postMessage({ type: "events", gameId, version: snapshot?.version, events: publicEvents });
-  }, [gameId, source, boardSource, snapshot?.version, snapshot?.poolRevision, boardPhotoData, presentation]);
+  }, [gameId, source, boardSource, snapshot?.version, snapshot?.poolRevision, boardPhotoData, presentation, giftBoardOpen]);
 
   async function send(type: string, payload: JsonRecord = {}) {
     if (!snapshot?.id) return;
@@ -1067,6 +1101,11 @@ export default function HostApp() {
             {snapshot && live.status && <RefreshStatus liveStatus={live.status} lastChecked={Math.max(lastChecked ?? 0, live.lastSync ?? 0) || undefined}
               onRefresh={() => void refreshPublic().catch(() => undefined)} refreshing={refreshing} />}
             {snapshot && <button className="button button--quiet" type="button" onClick={() => window.open(boardUrl, "elephant-room-board")}>Open room board</button>}
+            {snapshot && !snapshot.archived && !snapshot.roundDivider && !presentation && ["opening", "round2", "round3"].includes(snapshot.phase) && (
+              <button className="button button--quiet" type="button" onClick={() => showGiftBoard(!giftBoardOpen)}>
+                {giftBoardOpen ? "Close gift board" : "Open gift board"}
+              </button>
+            )}
             {snapshot && !snapshot.archived && snapshot.players.length > 0 && <RejoinControl key={`rejoin-${snapshot.id}`} players={snapshot.players} issue={recovery} />}
             {removalAvailable && <RemovePlayerControl key={snapshot.id} snapshot={snapshot} send={send} />}
             {snapshot && !snapshot.archived && (

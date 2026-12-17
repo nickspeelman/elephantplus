@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { MAX_PROFILE_GIF_BYTES, PROFILE_GIF_MIME } from "../shared/profile-gif";
 import {
   RuleError,
   applyGameCommand,
@@ -1049,15 +1051,21 @@ async function authorizePhotoUpload(c: Parameters<typeof app.fetch>[0] extends n
   return { row, auth };
 }
 
-app.put("/api/player/games/:code/photo", requireCsrf(), async (c) => {
+app.put("/api/player/games/:code/photo", requireCsrf(), bodyLimit({
+  maxSize: MAX_PROFILE_GIF_BYTES,
+  onError: () => { throw new HttpError(413, "Profile GIFs must be no larger than 256 KiB.", "photo_too_large"); },
+}), async (c) => {
   const auth = c.get("auth");
   if (!auth.playerId) throw new HttpError(401, "The player seat is missing.", "not_authenticated");
   const { row } = await authorizePhotoUpload(c, "player", auth.playerId);
-  if (!c.req.header("Content-Type")?.toLowerCase().startsWith("image/jpeg")) throw new HttpError(415, "Upload a JPEG photo.", "invalid_jpeg");
+  const contentType = c.req.header("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
+  if (contentType !== "image/jpeg" && contentType !== PROFILE_GIF_MIME) {
+    throw new HttpError(415, "Upload a JPEG photo or a GIF.", "invalid_photo_format");
+  }
   const playerId = auth.playerId;
   const bytes = await c.req.arrayBuffer();
   return c.json(await withLiveCommit(c.env, c.executionCtx, row.id, deadline =>
-    storePhoto(c.env.DB, row.id, "player", playerId, playerId, bytes, now(), deadline)));
+    storePhoto(c.env.DB, row.id, "player", playerId, playerId, bytes, now(), contentType, deadline)));
 });
 
 app.delete("/api/player/games/:code/photo", requireCsrf(), async (c) => {
@@ -1099,10 +1107,11 @@ app.get("/api/photos/:kind/:subject", async (c) => {
   const photo = await readPhoto(c.env.DB, gameId, kind, subjectId);
   const etag = `"photo-${photo.revision}"`;
   if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
-  return new Response(photo.jpeg, {
+  return new Response(photo.bytes, {
     headers: {
-      "Content-Type": "image/jpeg",
+      "Content-Type": photo.contentType,
       "Cache-Control": "private, max-age=31536000, immutable",
+      "X-Content-Type-Options": "nosniff",
       ETag: etag,
     },
   });

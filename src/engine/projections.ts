@@ -1,6 +1,6 @@
 import type { BoxColor, GameState, PlayerId, PoolSlot, RoundDividerProjection } from "../shared/domain";
 import { initiativeWeightForWait, pauseAdjustedMilliseconds } from "./math";
-import { giftOfPlayer, giftInHostSlot } from "./state";
+import { giftOfPlayer, giftInHostSlot, takeLockOddsForGift } from "./state";
 
 function publicHolder(state: GameState, giftId: string): Record<string, unknown> {
   const holder = state.holderByGift[giftId]!;
@@ -119,7 +119,7 @@ export function getPublicProjection(
       photoRevision: gift.photoRevision,
       shielded: state.round2?.shieldGiftId === gift.id,
       lockOdds: gift.kind === "ordinary" && gift.lock && !gift.lock.locked
-        ? (currentOdds[gift.id] ?? gift.lock.base)
+        ? Math.min(100, currentOdds[gift.id] ?? gift.lock.base)
         : undefined,
       locked: gift.kind === "ordinary" ? Boolean(gift.lock?.locked) : false,
       lockCause: gift.kind === "ordinary" ? gift.lock?.cause : undefined,
@@ -224,6 +224,12 @@ export function getHostProjection(state: GameState, asOf = new Date().toISOStrin
   const openingPlayerId = state.opening?.called?.playerId ?? state.opening?.order[state.opening.cursor];
   const round2Decision = state.round2?.turn?.decision;
   const round3Turn = state.round3?.turn;
+  const round3Decision = structuredClone(round3Turn?.decision);
+  for (const preview of round3Decision?.legalTargets ?? []) {
+    if (preview.target.kind === "host") {
+      preview.takeLockProbabilityIfSwapGoesThrough = takeLockOddsForGift(state, preview.target.giftId);
+    }
+  }
   const callOnId = round3Turn?.pendingDefense?.defenderId
     ?? round3Turn?.decision?.actorId
     ?? round2Decision?.actorId
@@ -244,7 +250,7 @@ export function getHostProjection(state: GameState, asOf = new Date().toISOStrin
         decision: structuredClone(round3Turn.pendingDefense),
         choices: ["lock", "allow"],
       }
-    : round3Turn?.decision
+    : round3Turn && round3Decision
       ? {
           kind: "round3-decision",
           callOnPlayerId: callOnId,
@@ -252,7 +258,7 @@ export function getHostProjection(state: GameState, asOf = new Date().toISOStrin
           callOnPronouns: callOn?.pronouns,
           scheduledPlayerId: round3Turn.scheduledPlayerId,
           nextScheduledPlayerId: undefined,
-          decision: structuredClone(round3Turn.decision),
+          decision: round3Decision,
         }
       : round2Decision
         ? {

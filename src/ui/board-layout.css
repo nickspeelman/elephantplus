@@ -112,6 +112,18 @@
 .board-directory__list li > div > span { color: var(--muted); }
 .board-directory__list .status-chip { flex: none; gap: 0.25em; font-size: clamp(0.74rem, 1.15vw, 1rem); }
 
+.board-directory__list .board-directory__player--locked {
+  border-color: var(--locked-line);
+  background: var(--locked-surface);
+  color: var(--locked-ink);
+}
+
+.board-directory__player--locked .status-chip {
+  border-color: var(--locked-line);
+  background: var(--locked-surface);
+  color: var(--locked-ink);
+}
+
 .room-board.room-board--with-rejoin > :is(.board-live, .board-result, .round-divider--presentation, .archived-game--presentation) {
   flex: 1;
   width: 100%;
@@ -119,6 +131,7 @@
 }
 
 .room-board .board-live {
+  position: relative;
   display: grid;
   min-height: calc(100vh - clamp(3rem, 6vw, 7rem));
   grid-template-rows: minmax(0, 1fr) minmax(4.5rem, auto);
@@ -154,6 +167,8 @@
   min-width: 0;
 }
 
+.board-live__main[inert], .board-live__footer[inert] { opacity: 0.24; }
+
 .board-live__call > .board-take {
   margin-top: clamp(0.75rem, 1.65vw, 1.5rem);
 }
@@ -167,7 +182,7 @@
 }
 
 .board-live__label {
-  margin-bottom: 0.45rem;
+  margin-bottom: clamp(0.65rem, 1.35vh, 1rem);
   color: var(--muted);
   font-size: clamp(1rem, 1.7vw, 1.5rem);
   font-weight: 750;
@@ -180,9 +195,15 @@
   gap: clamp(0.65rem, 1.65vw, 1.75rem);
 }
 
+.board-live__identity {
+  display: grid;
+  min-width: 0;
+  gap: clamp(0.55rem, 1.25vh, 0.95rem);
+}
+
 .board-live__person h1 {
-  font-size: clamp(2.5rem, 7.3vw, 8.5rem);
-  line-height: 0.95;
+  font-size: clamp(2.5rem, min(6vw, 11vh), 7.5rem);
+  line-height: 1.04;
 }
 
 .board-live__person .avatar {
@@ -198,7 +219,7 @@
 }
 
 .board-live__pronouns {
-  margin-top: 0.35rem;
+  line-height: 1.25;
 }
 
 .board-live__call .board-live__cue {
@@ -257,7 +278,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 0.65rem clamp(1rem, 3vw, 3rem);
-  margin-top: clamp(0.65rem, 1.5vw, 1.75rem);
+  margin-top: clamp(0.9rem, 2vh, 1.75rem);
 }
 
 .board-live__gift {
@@ -292,7 +313,7 @@
 }
 
 .board-live__scheduled {
-  margin-top: clamp(0.55rem, 1vw, 1.1rem);
+  margin-top: clamp(0.75rem, 1.65vh, 1.25rem);
 }
 
 .board-live__scheduled strong {
@@ -537,7 +558,6 @@
   }
 
   .board-live__person h1 { font-size: clamp(2.5rem, 5vw, 4rem); }
-  .board-live__details { margin-top: 0.55rem; }
   .board-live__gift > strong,
   .board-live__details .swap-tokens b { font-size: clamp(1.3rem, 2.1vw, 1.75rem); }
   .board-live__call > .board-take { margin-top: 0.75rem; }

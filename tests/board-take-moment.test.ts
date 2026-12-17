@@ -70,6 +70,22 @@ describe("room take moments", () => {
     ]);
   });
 
+  it("shows odds and a take lock after an ordinary host trade with no defensive stage", () => {
+    const stages = getRoomTakeStages(snapshot, [
+      publicEvent("trade", "SWAP_COMPLETED", { targetGiftId: "lamp", target: { kind: "host", giftId: "lamp" } }),
+      publicEvent("rise", "LOCK_ODDS_CHANGED", {
+        giftId: "lamp", before: 90, after: 100.5, increase: 10.5, sample: 0.375, trigger: "successful-host-take",
+      }),
+      publicEvent("lock", "GIFT_LOCKED", { giftId: "lamp", playerId: "lee", cause: "take" }),
+    ]);
+    expect(stages).toMatchObject([
+      { kind: "host-trade", key: "rise:trade", giftName: "Lamp" },
+      { kind: "increase", key: "rise", beforePercent: 90, afterPercent: 100.5, increasePoints: 10.5, increaseRange: { min: 6, max: 18 } },
+      { kind: "odds", key: "rise:result", afterPercent: 100.5 },
+      { kind: "locked", key: "lock", cause: "take", holderName: "Lee" },
+    ]);
+  });
+
   it("keeps the resulting percentage off the board until the final odds reveal", () => {
     const [increase, odds] = getRoomTakeStages(snapshot, [
       publicEvent("rise", "LOCK_ODDS_CHANGED", { giftId: "lamp", before: 40, after: 52.5, trigger: "successful-player-take" }),
@@ -91,7 +107,7 @@ describe("room take moments", () => {
     expect(stages[1]).toMatchObject({ kind: "odds", afterPercent: 100.5 });
   });
 
-  it.each([undefined, NaN, 1, -0.01])("shows settled odds when the recorded sample is %s", (sample) => {
+  it.each([undefined, NaN, 1, -0.01])("keeps the committed odds without guessing a range when the recorded sample is %s", (sample) => {
     const [stage] = getRoomTakeStages(snapshot, [
       publicEvent("rise", "LOCK_ODDS_CHANGED", {
         giftId: "lamp", before: 12, after: 13, sample, trigger: "successful-player-take",
@@ -101,15 +117,46 @@ describe("room take moments", () => {
     expect(stage).not.toHaveProperty("increaseRange");
   });
 
-  it("shows all committed locks and skips trades and turn cooldowns", () => {
+  it("animates a committed zero change before revealing 0.0 points and 0.0% odds", () => {
+    const [roll, result, increase, odds] = getRoomTakeStages(snapshot, [
+      publicEvent("roll", "DEFENSE_ROLLED", { giftId: "lamp", probability: 0, hit: false }),
+      publicEvent("rise", "LOCK_ODDS_CHANGED", {
+        giftId: "lamp", before: 0, after: 0, increase: 0, sample: 0.4, trigger: "successful-player-take",
+      }),
+    ]);
+    expect(roll).toMatchObject({ kind: "roll", oddsPercent: 0 });
+    expect(result).toMatchObject({ kind: "roll-result" });
+    expect(increase).toMatchObject({ kind: "increase", increasePoints: 0 });
+    expect(increase).not.toHaveProperty("increaseRange");
+    const rolling = renderToStaticMarkup(createElement(BoardTakeMoment, { stage: increase!, animationEndsAt: Date.now() + 2000 }));
+    expect(rolling).toContain('data-room-odds-roll="rolling"');
+    expect(rolling).toContain("board-take__increase-pulse");
+    expect(rolling).not.toContain("percentage points");
+    expect(renderToStaticMarkup(createElement(BoardTakeMoment, { stage: increase! }))).toContain(">0.0 percentage points</span>");
+    expect(renderToStaticMarkup(createElement(BoardTakeMoment, { stage: odds! }))).toContain(">0.0%</strong>");
+  });
+
+  it("uses the real numerical roll range when the new odds increase from zero", () => {
+    const [increase, odds] = getRoomTakeStages(snapshot, [
+      publicEvent("rise", "LOCK_ODDS_CHANGED", {
+        giftId: "lamp", before: 0, after: 3, increase: 3, sample: 0.25, trigger: "successful-player-take",
+      }),
+    ]);
+    expect(increase).toMatchObject({ kind: "increase", beforePercent: 0, afterPercent: 3, increaseRange: { min: 2, max: 6 } });
+    const rolling = renderToStaticMarkup(createElement(BoardTakeMoment, { stage: increase!, animationEndsAt: Date.now() + 2000 }));
+    expect(rolling).toMatch(/\+[2-6]\.\d percentage points/);
+    expect(rolling).not.toContain("board-take__increase-pulse");
+    expect(odds).toMatchObject({ kind: "odds", afterPercent: 3 });
+  });
+
+  it("shows all committed locks and skips box trades and turn cooldowns", () => {
     const stages = getRoomTakeStages(snapshot, [
       publicEvent("accept", "DEFENSIVE_DECISION_RESOLVED", { targetGiftId: "lamp", choice: "lock" }),
       publicEvent("lock", "GIFT_LOCKED", { giftId: "lamp", cause: "defensive", playerId: "lee" }),
       publicEvent("extra", "GIFT_LOCKED", { giftId: "lamp", cause: "cycle", playerId: "lee" }),
       publicEvent("pass", "GIFT_LOCKED", { giftId: "lamp", cause: "pass", playerId: "lee" }),
       publicEvent("cooldown", "LOCK_ODDS_CHANGED", { giftId: "lamp", before: 17, after: 15, trigger: "turn-carryover" }),
-      publicEvent("trade", "SWAP_COMPLETED", { targetGiftId: "lamp", target: { kind: "host", giftId: "lamp" } }),
-      publicEvent("box", "SWAP_COMPLETED", { targetGiftId: "red", target: { kind: "player", giftId: "red" } }),
+      publicEvent("box", "SWAP_COMPLETED", { targetGiftId: "red", target: { kind: "host", giftId: "red" } }),
     ]);
     expect(stages).toMatchObject([
       { kind: "locked", cause: "defensive", key: "lock" },

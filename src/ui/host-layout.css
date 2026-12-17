@@ -286,6 +286,22 @@
   flex: 0 1 13rem;
 }
 
+.host-table-targets {
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.65rem;
+  border: 1px solid rgb(var(--gold-rgb) / 0.4);
+  border-radius: 0.8rem;
+}
+
+.host-table-targets h4,
+.host-player-targets h4 { margin: 0; font-size: 0.9rem; }
+.host-table-targets h4 { color: var(--orange); }
+.host-targets__hint { margin: 0; color: var(--muted); font-size: 0.85rem; }
+.host-table-targets .data-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }
+.host-table-targets .gift-row { grid-template-columns: minmax(0, 1fr) auto; }
+.host-table-targets .gift-row--with-photo { grid-template-columns: auto minmax(0, 1fr) auto; }
+
 .host-view .search-box input {
   min-height: 2.35rem;
   padding-block: 0.42rem;

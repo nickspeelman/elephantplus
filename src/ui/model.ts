@@ -120,6 +120,7 @@ export interface SettlementView {
 }
 
 export const tradingOverMessage = "Trading is over. Everyone has locked a gift or is holding a Mystery Box.";
+export const lockCooldownNote = "Most odds gained in a swap chain cool off at turn end. A host trade keeps the full gains on unlocked gifts.";
 
 export function asRecord(value: unknown): JsonRecord {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -192,6 +193,14 @@ function normalizePlayer(value: unknown, leaders: Set<string>): PlayerView {
   };
 }
 
+const giftNameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+export function compareGiftNames(left: GiftView, right: GiftView): number {
+  return giftNameOrder.compare(left.name, right.name)
+    || giftNameOrder.compare(left.holderName, right.holderName)
+    || left.id.localeCompare(right.id);
+}
+
 function normalizeGift(value: unknown): GiftView {
   const g = asRecord(value);
   const holder = asRecord(pick(g, "holder", "owner"));
@@ -209,14 +218,15 @@ function normalizeGift(value: unknown): GiftView {
         : text(pick(holder, "kind")) === "wrapped"
           ? "Wrapped"
           : "Available");
+  const holderSlotId = text(pick(g, "slotId", "holderSlotId")) || text(pick(holder, "slotId")) || undefined;
   return {
     id: text(pick(g, "id", "giftId")),
     name,
     holderId: text(pick(g, "holderId", "ownerId")) || text(pick(holder, "id", "playerId")) || undefined,
     holderName:
       text(pick(g, "holderName", "ownerName")) || text(pick(holder, "name", "displayName")) || "Host",
-    holderSlotId: text(pick(g, "slotId", "holderSlotId")) || text(pick(holder, "slotId")) || undefined,
-    holderKind: text(pick(g, "holderKind")) || text(pick(holder, "kind")) || undefined,
+    holderSlotId,
+    holderKind: text(pick(g, "holderKind")) || text(pick(holder, "kind")) || (holderSlotId ? "host" : undefined),
     state,
     lockOdds:
       typeof pick(g, "lockOdds", "currentOdds", "current") === "number"
@@ -314,7 +324,7 @@ export function normalizeSnapshot(rawValue: unknown): NormalizedSnapshot {
     gifts.sort((left, right) => {
       const leftWrapped = left.holderKind === "wrapped";
       const rightWrapped = right.holderKind === "wrapped";
-      if (leftWrapped && rightWrapped) return left.name.localeCompare(right.name, undefined, { numeric: true });
+      if (leftWrapped && rightWrapped) return compareGiftNames(left, right);
       return Number(rightWrapped) - Number(leftWrapped);
     });
   }

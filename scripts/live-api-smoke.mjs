@@ -269,13 +269,29 @@ checks.push("independent pool revision");
 
 let racePickId;
 let racePickStatus;
+let checkedLastGiftIsPlayable = false;
+const unlockedPlayerGifts = board => board.gifts.filter(gift =>
+  gift.kind === "ordinary" && gift.holder?.kind === "player" && !gift.locked);
 while (hostEnvelope.snapshot.game.phase === "round3") {
   const actions = hostEnvelope.snapshot.host.legalActions ?? [];
   if (actions.includes("DRAW_ROUND_3")) await hostCommand("DRAW_ROUND_3");
   else if (actions.includes("PASS_AND_LOCK")) {
-    const trading = hostEnvelope.snapshot.players.filter((player) => player.status === "trading");
-    if (trading.length === 1) {
-      const bettor = players.find(({ id }) => id !== trading[0].id);
+    const unlocked = unlockedPlayerGifts(hostEnvelope.publicBoard);
+    const decisionPlayerId = hostEnvelope.snapshot.host.decisionPlayerId;
+    if (unlocked.length === 2) {
+      const remaining = unlocked.find(gift => gift.holderId !== decisionPlayerId);
+      assert(remaining, "an ordinary gift will remain after this lock");
+      const { envelope } = await hostCommand("PASS_AND_LOCK");
+      const stillUnlocked = unlockedPlayerGifts(envelope.publicBoard);
+      assert(envelope.snapshot.game.phase === "round3" && envelope.publicBoard.pool.status === "open", "trading and betting continue with one ordinary gift in play");
+      assert(stillUnlocked.length === 1 && stillUnlocked[0].id === remaining.id && stillUnlocked[0].holderId === remaining.holderId, "the remaining ordinary gift stays unlocked with its holder");
+      assert(envelope.snapshot.host.legalActions.includes("DRAW_ROUND_3"), "the host can draw the remaining holder");
+      checkedLastGiftIsPlayable = true;
+    } else if (unlocked.length === 1) {
+      const [finalGift] = unlocked;
+      const spectators = players.filter(({ id }) => id !== finalGift.holderId);
+      const bettor = spectators.find(({ id }) => id !== players[0].id) ?? spectators[0];
+      assert(finalGift.holderId === decisionPlayerId && bettor, "the last ordinary gift holder gets a decision and a spectator can bet");
       racePickId = commandId("race-last-lock");
       const pickRequest = fetch(new URL(`/api/player/games/${gameCode}/pool/1`, baseUrl), {
         method: "PUT",
@@ -285,16 +301,23 @@ while (hostEnvelope.snapshot.game.phase === "round3") {
           "X-CSRF-Token": bettor.client.csrf,
           Cookie: [...bettor.client.cookies].map(([key, value]) => `${key}=${value}`).join("; "),
         },
-        body: JSON.stringify({ commandId: racePickId, targetPlayerId: trading[0].id }),
+        body: JSON.stringify({ commandId: racePickId, targetPlayerId: decisionPlayerId }),
       });
-      const [pickResponse] = await Promise.all([pickRequest, hostCommand("PASS_AND_LOCK")]);
+      const [pickResponse, { envelope }] = await Promise.all([pickRequest, hostCommand("PASS_AND_LOCK")]);
       racePickStatus = pickResponse.status;
       assert([200, 409, 422].includes(racePickStatus), `racing pick resolved cleanly (${racePickStatus})`);
+      const finalLock = envelope.publicEvents.find((event) => event.type === "GIFT_LOCKED" && event.data.cause === "pass");
+      const closing = envelope.publicEvents.find((event) => event.type === "EXCHANGE_CLOSED");
+      assert(finalLock?.data.playerId === decisionPlayerId && finalLock.data.giftId === finalGift.id, "the last holder's decision locks the gift");
+      assert(closing?.data.reason === "all-active-players-locked-or-holding-boxes" && finalLock.sequence < closing.sequence, "the last lock is recorded before exchange closure");
+      assert(envelope.publicBoard.gifts.some((gift) => gift.id === finalGift.id && gift.holderId === decisionPlayerId && gift.state === "Locked"), "the room shows the final gift locked with its holder");
+      assert(envelope.snapshot.game.phase === "reveal" && !envelope.snapshot.host.legalActions.includes("DRAW_ROUND_3"), "the final lock closes trading and ends draws");
     } else await hostCommand("PASS_AND_LOCK");
   }
   else throw new Error(`Unexpected Round 3 host actions: ${JSON.stringify(actions)}`);
 }
 assert(hostEnvelope.snapshot.game.phase === "reveal", "exact end closes exchange and pool");
+assert(checkedLastGiftIsPlayable, "the rehearsal continued to the last ordinary gift holder's decision");
 await players[0].client.request(`/api/player/games/${gameCode}/pool/0`, {
   method: "PUT",
   json: { commandId: commandId("late-pick"), targetPlayerId: players[1].id },
@@ -343,7 +366,7 @@ assert(racePickStatus === 200 ? racingWrite && racingWrite.sessionSequence < clo
 const replayed = await replayExport(exported);
 assert(replayed.eventCount === exported.events.length && replayed.poolMatches, "downloaded history reconstructs game and pool results");
 checks.push(`event replay (${replayed.eventCount} events)`);
-checks.push("late bet, reveal, feedback, export, settlement");
+checks.push("last ordinary gift stays playable, pool pick races the actual last lock, late bet, reveal, feedback, export, settlement");
 
 const afterFinishedArchive = (await host.request(`/api/host/games/${gameId}/close-and-new`, {
   json: { commandId: commandId("archive-finished"), confirmation: "New Game" },
@@ -476,6 +499,7 @@ const removedInRound2 = await removalGuest("Rowan");
 const removedInRound3 = await removalGuest("Alex");
 const remainingFirst = await removalGuest("Jamie");
 const remainingSecond = await removalGuest("Quinn");
+const remainingThird = await removalGuest("Sage");
 assert(removedInRound2.id !== formerGuest.id, "a new valid join with the name of a removed seat gets a distinct seat");
 removalGame = (await host.request(`/api/host/games/${replacement.id}/snapshot`)).body;
 await removalCommand("SET_BOX_ASSIGNMENT", { zonkColor: "blue" });
@@ -506,18 +530,27 @@ assert(firstAfterRemoval.body.snapshot.pool.slots[0].targetPlayerId === remainin
 assert(!secondAfterRemoval.body.snapshot.pool.slots[0].targetPlayerId, "picks targeting the removed player are cleared");
 await removedInRound3.client.request(`${removalPlayerPath}/pool/0`, { method: "PUT", json: { commandId: commandId("removed-pick"), targetPlayerId: remainingFirst.id }, expectStatus: 410 });
 await removalCommand("DRAW_ROUND_3");
-assert(removalGame.snapshot.host.legalTargets.some(gift => gift.giftId === hostGiftId && gift.slotId === removedHostSlot), "the extra host gift is a legal Round 3 target");
+const ordinaryHostTarget = removalGame.snapshot.host.legalTargets.find(gift => gift.giftId === hostGiftId && gift.slotId === removedHostSlot);
+assert(ordinaryHostTarget && typeof ordinaryHostTarget.lockOdds === "number" && typeof ordinaryHostTarget.takeLockOdds === "number" && ordinaryHostTarget.defensiveLockOdds === 0, "the extra host gift has base and take lock odds with no chance of a defensive offer");
+const hostTradeActor = removalGame.snapshot.host.decisionPlayerId;
+const giftGivenToHost = removalGame.publicBoard.gifts.find(gift => gift.holderId === hostTradeActor);
 await removalCommand("ROUND_3_TAKE", { targetGiftId: hostGiftId });
-assert(removalGame.publicBoard.gifts.find(gift => gift.id === hostGiftId)?.holder?.kind === "player", "the exchange moves the extra host gift into play");
+const takenHostGift = removalGame.publicBoard.gifts.find(gift => gift.id === hostGiftId);
+const hostTakeIncrease = removalGame.publicEvents.find(event => event.type === "LOCK_ODDS_CHANGED" && event.data.trigger === "successful-host-take");
+assert(takenHostGift?.holderId === hostTradeActor, "the exchange moves the extra host gift into play");
+assert(hostTakeIncrease?.data.giftId === hostGiftId && hostTakeIncrease.data.after > ordinaryHostTarget.lockOdds && takenHostGift.lockOdds === hostTakeIncrease.data.after, "the ordinary host take rolls a full increase that survives turn end");
+assert(giftGivenToHost && removalGame.publicBoard.gifts.find(gift => gift.id === giftGivenToHost.id)?.holder?.slotId === removedHostSlot, "the traded gift replaces the host slot");
+assert(removalGame.snapshot.host.legalActions.includes("DRAW_ROUND_3") && !removalGame.publicEvents.some(event => event.type === "DEFENSE_ROLLED"), "a host trade ends the chain with no defensive roll");
 
 await removalCommand("DRAW_ROUND_3");
 const goodBox = removalGame.publicBoard.gifts.find(gift => gift.kind === "box" && gift.color === "red");
 assert(goodBox?.holder?.kind === "host", "the red good-prize box is still on the host table");
-const currentSeats = [remainingFirst, remainingSecond];
+const currentSeats = [remainingFirst, remainingSecond, remainingThird];
 const boxHolder = currentSeats.find(({ id }) => id === removalGame.snapshot.host.decisionPlayerId);
-const otherSeat = currentSeats.find(({ id }) => id !== boxHolder?.id);
-assert(boxHolder && otherSeat, "the Mystery Box check uses the two remaining seats");
+const observer = currentSeats.find(({ id }) => id !== boxHolder?.id);
+assert(boxHolder && observer, "the Mystery Box check uses the three remaining seats");
 await removalCommand("ROUND_3_TAKE", { targetGiftId: goodBox.id });
+assert(removalGame.snapshot.game.phase === "round3", "the Mystery Box host trade leaves two unlocked ordinary gifts and play continues");
 const playerSnapshotPath = `${removalPlayerPath}/snapshot`;
 const isGoodBox = (details) => details?.color === "red" && details?.contents === "good";
 const ownBox = await boxHolder.client.request(playerSnapshotPath);
@@ -526,24 +559,39 @@ assert(ownBox.response.headers.get("cache-control")?.includes("no-store"), "the 
 const refreshedBox = await boxHolder.client.request(playerSnapshotPath);
 assert(isGoodBox(refreshedBox.body.snapshot.player.currentMysteryBox), "the holder still sees the private content after refreshing");
 assert(!JSON.stringify(ownBox.body.publicBoard).includes('"good"'), "the room snapshot in the holder response omits the assignment");
-const otherView = await otherSeat.client.request(playerSnapshotPath);
+const otherView = await observer.client.request(playerSnapshotPath);
 assert(!otherView.body.snapshot.player.currentMysteryBox && !JSON.stringify(otherView.body).includes('"good"'), "another authenticated player cannot see the private content");
 const hostView = await host.request(`/api/host/games/${replacement.id}/snapshot`);
 assert(!JSON.stringify(hostView.body).includes('"good"'), "the ordinary host snapshot still omits the assignment");
 assert(!JSON.stringify(removalGame.publicEvents).includes('"good"'), "the box transfer's public events omit the private content");
 
 await removalCommand("DRAW_ROUND_3");
-if (removalGame.snapshot.host.decisionPlayerId === boxHolder.id) {
-  await removalCommand("PASS_AND_PLAY");
-  await removalCommand("DRAW_ROUND_3");
-}
-assert(removalGame.snapshot.host.decisionPlayerId === otherSeat.id, "the other seat can take the Mystery Box from its first holder");
+const otherSeat = currentSeats.find(({ id }) => id === removalGame.snapshot.host.decisionPlayerId && id !== boxHolder.id);
+assert(otherSeat, "the remaining scheduled seat can take the Mystery Box from its first holder");
 await removalCommand("ROUND_3_TAKE", { targetGiftId: goodBox.id });
 const formerBoxView = await boxHolder.client.request(playerSnapshotPath);
 const newBoxView = await otherSeat.client.request(playerSnapshotPath);
 assert(!formerBoxView.body.snapshot.player.currentMysteryBox && !formerBoxView.body.snapshot.viewer.currentMysteryBox, "the former holder's refreshed response omits the contents");
 assert(isGoodBox(newBoxView.body.snapshot.player.currentMysteryBox), "the private content transfers to the new holder");
 checks.push("holder-only Mystery Box content and privacy after transfer");
+
+// Play through to the new box holder's next scheduled turn without locking
+// the two remaining ordinary gifts, so the host-return rule stays testable.
+for (let action = 0; action < 8 && removalGame.snapshot.host.decisionPlayerId !== otherSeat.id; action += 1) {
+  if (removalGame.snapshot.host.legalActions.includes("DRAW_ROUND_3")) await removalCommand("DRAW_ROUND_3");
+  else await removalCommand("PASS_AND_PLAY");
+}
+assert(removalGame.snapshot.host.decisionPlayerId === otherSeat.id, "the box holder gets another scheduled decision");
+const boxOnHostTable = removalGame.publicBoard.gifts.find(gift => gift.kind === "box" && gift.holder?.kind === "host");
+assert(boxOnHostTable && !removalGame.snapshot.host.legalTargets.some(gift => gift.slotId), "the box holder has no host target even when a box remains on the host table");
+const blockedReturn = await host.request(removalCommands, {
+  json: {
+    commandId: commandId("return-box"), expectedGameVersion: removalGame.snapshot.game.version,
+    type: "ROUND_3_TAKE", payload: { targetGiftId: boxOnHostTable.id },
+  },
+  expectStatus: 422,
+});
+assert(blockedReturn.body.code === "illegal_target", "the API rejects returning a Mystery Box to the host");
 
 for (let action = 0; removalGame.snapshot.game.phase === "round3" && action < 12; action += 1) {
   const legalActions = removalGame.snapshot.host.legalActions;
@@ -556,10 +604,10 @@ assert(removalGame.snapshot.game.phase === "reveal", "the exchange can finish af
 await removalCommand("REVEAL_BOXES");
 await removalCommand("RECORD_FALLBACK", { disposition: "Host kept the remaining prizes." });
 const removalHistory = (await host.request(`/api/host/games/${replacement.id}/export`)).body;
-assert(removalHistory.lookup.players.length === 5, "historical seat pseudonyms include all departed players");
+assert(removalHistory.lookup.players.length === 6, "historical seat pseudonyms include all departed players");
 assert(!JSON.stringify(removalHistory).includes(removedHostSlot), "the history aliases departing-seat host slot IDs consistently");
 assert(removalHistory.replayVerification.poolMatches && (await replayExport(removalHistory)).poolMatches, "removed-player holdings and pool priority replay correctly");
-checks.push("removed-seat authentication, recovery revocation, host trades, and pool replay");
+checks.push("removed-seat authentication, recovery revocation, host trade odds and previews, and pool replay");
 
 const undoLobby = (await host.request("/api/host/games", { json: { commandId: commandId("undo-fixture") } })).body.snapshot.game;
 const undoPlayerPath = `/api/player/games/${undoLobby.code}`;

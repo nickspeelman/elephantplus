@@ -8,6 +8,11 @@ export interface LockParameters {
   base: number;
 }
 
+export const UNTAKEN_BONUS_LOCK_INITIALIZATION = "untaken-bonus-v1";
+export const LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION = "untaken-lowest-bonus-v2";
+const UNTAKEN_LOCK_BONUS_POINTS = 10;
+const MAX_STARTING_LOCK_ODDS = 40;
+
 export function clamp(value: number, minimum: number, maximum: number): number {
   return Math.max(minimum, Math.min(maximum, value));
 }
@@ -15,6 +20,7 @@ export function clamp(value: number, minimum: number, maximum: number): number {
 export function calculateLockParameters(
   playerCount: number,
   counts: Record<GiftId, Round2GiftCounts>,
+  initialization: "legacy" | typeof UNTAKEN_BONUS_LOCK_INITIALIZATION | typeof LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION = LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION,
 ): Record<GiftId, LockParameters> {
   const demand = Object.fromEntries(
     Object.entries(counts).map(([giftId, count]) => [
@@ -36,6 +42,20 @@ export function calculateLockParameters(
     );
     const factor = 1.2 * s * (0.35 + 0.65 * w);
     result[giftId] = { d, w, s, factor, base };
+  }
+  if (initialization === "legacy") return result;
+  const originalBases = Object.values(result).map(({ base }) => base);
+  if (initialization === UNTAKEN_BONUS_LOCK_INITIALIZATION) {
+    const untakenBase = Math.min(55, Math.max(...originalBases) + 15);
+    for (const [giftId, count] of Object.entries(counts)) {
+      if (count.taken === 0) result[giftId]!.base = untakenBase;
+    }
+    return result;
+  }
+
+  const untakenBase = Math.min(MAX_STARTING_LOCK_ODDS, Math.min(...originalBases) + UNTAKEN_LOCK_BONUS_POINTS);
+  for (const [giftId, parameters] of Object.entries(result)) {
+    parameters.base = counts[giftId]!.taken === 0 ? untakenBase : Math.min(MAX_STARTING_LOCK_ODDS, parameters.base);
   }
   return result;
 }
@@ -60,6 +80,7 @@ export function takeLockPreview(
   currentGiftTakes: number,
   currentSuccessfulSwaps: number,
 ): number {
+  if (current >= 100) return 1;
   const meanIncrease = 17
     * factor
     * (1 + 0.25 * currentGiftTakes)

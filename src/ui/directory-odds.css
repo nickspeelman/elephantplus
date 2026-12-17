@@ -111,6 +111,21 @@
   background: #303527;
 }
 
+.player-row.is-locked .player-row__draw.directory-odds {
+  border-color: var(--locked-line);
+  background: #333939;
+}
+
+.player-row.is-locked .status-chip--unavailable {
+  border-color: var(--locked-line);
+  background: var(--locked-surface);
+  color: var(--locked-ink);
+}
+
+.player-row.is-locked .directory-odds__line,
+.player-row.is-locked .directory-odds__metric b { color: var(--locked-ink); }
+.player-row.is-locked .directory-odds__status { color: var(--locked-muted); }
+
 .gift-row--button .directory-odds {
   pointer-events: none;
 }

@@ -45,7 +45,7 @@ async function saveCrop(page: Page) {
 }
 
 test("complete game from host, phone and reconnected room windows", async ({ page: host, browser }) => {
-  test.setTimeout(240_000);
+  test.setTimeout(300_000);
   const errors: string[] = [];
   const monitor = (page: Page) => page.on("pageerror", (error) => errors.push(error.message));
   monitor(host);
@@ -82,7 +82,7 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   const roomRejoin = room.getByRole("group", { name: "Rejoin the room" });
   const roomRejoinQr = roomRejoin.getByRole("img", { name: `QR code for ${joinUrl}` });
 
-  const seats = [["Maya", "she/her"], ["Lee", "they/them"], ["Jo", "he/him"]];
+  const seats = [["Maya", "she/her"], ["Lee", "they/them"], ["Jo", "he/him"], ["Rae", "she/they"]];
   const phones: Page[] = [];
   for (const [index, [name, pronouns]] of seats.entries()) {
     const phone = await browser.newPage({ viewport: { width: index === 0 ? 320 : 390, height: 640 }, isMobile: true, hasTouch: true });
@@ -258,7 +258,8 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   const openingPrompt = host.locator(".host-prompt");
   const wrappedGift = host.getByRole("combobox", { name: /^Wrapped gift/ });
   const revealedName = host.getByLabel("Revealed gift name");
-  for (const name of ["Lamp", "Puzzle", "Blanket"]) {
+  const giftNames = ["Lamp", "Puzzle", "Blanket", "Mug"];
+  for (const name of giftNames) {
     const opener = openingState.publicBoard.players.find((player: { id: string }) => player.id === openingState.snapshot.host.decisionPlayerId);
     const openerPhone = phones[seats.findIndex(([displayName]) => displayName === opener.name)]!;
     await expect(openingPrompt).toContainText("Call on");
@@ -319,7 +320,7 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
     ]);
     expect(opened.ok(), await opened.text()).toBe(true);
     openingState = await opened.json();
-    if (name !== "Blanket") {
+    if (name !== giftNames.at(-1)) {
       expect(openingState.snapshot.host.decisionPlayerId).not.toBe(opener.id);
       await expect(revealedName).toHaveValue("");
       await expect(wrappedGift).toBeFocused();
@@ -554,8 +555,11 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   await expect(actingNow.getByText(drawnActor.giftName, { exact: true })).toBeVisible();
   await expect(actingNow.getByRole("img", { name: /^Swap tokens:/ })).toHaveCount(0);
   await expect(roomScheduled).toHaveText(`Current turn ${drawnActor.name}`);
-  await expect(room.locator(".board-live__count").filter({ hasText: "Still trading" }).locator("dd")).toHaveText("3");
-  await expect(room.locator(".board-live__count").filter({ hasText: "Still to draw" }).locator("dd")).toHaveText("2");
+  await expect(room.locator(".board-live__count").filter({ hasText: "Still trading" }).locator("dd")).toHaveText(String(seats.length));
+  await expect(room.locator(".board-live__count").filter({ hasText: "Still to draw" }).locator("dd")).toHaveText(String(seats.length - 1));
+  const hostTable = host.getByRole("region", { name: "Host table" });
+  await expect(hostTable.getByRole("button", { name: /Mystery Box/ })).toHaveCount(2);
+  await expect(hostTable.getByText("Trading with the host ends the current turn.")).toBeVisible();
   const remaining = state.publicBoard.players.filter((player: { drawStatus: string }) => player.drawStatus === "awaiting-draw");
   await expect(awaitingDraw.locator(".board-initiative__name")).toHaveText(remaining.map((player: { name: string }) => player.name));
   await expect(awaitingDraw.locator(".board-initiative__weight")).toHaveText(remaining.map((player: { drawWeight: number }) => `${player.drawWeight.toFixed(2)}×`));
@@ -606,7 +610,7 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   await expect(phone.getByRole("button", { name: "Pass and lock", exact: true })).toHaveCount(0);
 
   // A real server roll can hit or miss. The host clock advances the public reveal.
-  await host.locator("button.gift-row--button").filter({ hasText: /Lamp|Puzzle|Blanket/ }).first().click();
+  await host.getByRole("region", { name: "Player gifts" }).locator("button.gift-row--button").first().click();
   await host.clock.pauseAt(await host.evaluate(() => Date.now() + 10_000));
   await expect(host.getByRole("button", { name: "Take", exact: true })).toBeEnabled();
   state = await answer(host, "Take", true);
@@ -686,14 +690,28 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
       await skip.click();
     }
   }
-  await host.locator("button.gift-row--button").filter({ hasText: new RegExp(`Mystery Box ${zonkColor}`, "i") }).click();
-  state = await answer(host, "Take");
-  await continueAfterRound3Action();
   const recipientPhone = phones[seats.findIndex(([name]) => name === boxRecipient.name)]!;
-  await Promise.all([recipientPhone, winningPhone].map((device) => device.getByRole("button", { name: "Refresh", exact: true }).click()));
   const privateResult = "Your Mystery Box contains the zonk";
-  await expect(recipientPhone.getByRole("heading", { name: privateResult, exact: true })).toBeVisible();
-  await expect(recipientPhone.getByText("Only you can see this before the reveal.", { exact: true })).toBeVisible();
+  const privateResultHeading = recipientPhone.getByRole("heading", { name: privateResult, exact: true });
+  await expect(recipientPhone.getByText("Live", { exact: true })).toBeVisible();
+  await expect(privateResultHeading).toHaveCount(0);
+  await hostTable.getByRole("button", { name: new RegExp(`Mystery Box ${zonkColor}`, "i") }).click();
+  const [, trade] = await Promise.all([
+    recipientPhone.waitForResponse(async response => {
+      if (!new URL(response.url()).pathname.endsWith("/snapshot") || response.request().method() !== "GET" || !response.ok()) return false;
+      const payload = await response.json();
+      return payload.snapshot?.player?.currentMysteryBox?.contents === "zonk";
+    }),
+    answer(host, "Trade with host"),
+  ]);
+  state = trade;
+  expect(state.publicEvents).toContainEqual(expect.objectContaining({ type: "ROUND_3_TURN_ENDED" }));
+  expect(state.publicEvents.some((event: { type: string }) => event.type === "DEFENSE_ROLLED")).toBe(false);
+  expect(state.snapshot.host.decisionPlayerId).toBeUndefined();
+  await continueAfterRound3Action();
+  await expect(privateResultHeading).toBeVisible();
+  await winningPhone.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(recipientPhone.getByText("If another player takes this box, they’ll see what’s inside. The room sees it at the reveal.", { exact: true })).toBeVisible();
   await expect(winningPhone.getByText(privateResult, { exact: true })).toHaveCount(0);
   await expect(room.getByText(privateResult, { exact: true })).toHaveCount(0);
 
@@ -701,7 +719,19 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
   for (let guard = 0; state.snapshot.game.phase === "round3" && guard < 20; guard += 1) {
     const actions: string[] = state.snapshot.host.legalActions;
     if (actions.includes("DRAW_ROUND_3")) state = await answer(host, "Draw next scheduled player");
-    else if (actions.includes("PASS_AND_LOCK")) state = await answer(host, "Pass and lock");
+    else if (actions.includes("PASS_AND_LOCK")) {
+      const unlockedOrdinaryGifts = state.publicBoard.gifts.filter((gift: {
+        kind: string; holder?: { kind: string }; locked?: boolean;
+      }) => gift.kind === "ordinary" && gift.holder?.kind === "player" && !gift.locked);
+      state = await answer(host, "Pass and lock");
+      if (unlockedOrdinaryGifts.length === 1) {
+        expect(state.snapshot.game.phase).toBe("reveal");
+      } else if (unlockedOrdinaryGifts.length === 2 && !state.publicEvents.some((event: { type: string; data?: { cause?: string } }) =>
+        event.type === "GIFT_LOCKED" && event.data?.cause === "cycle")) {
+        expect(state.snapshot.game.phase).toBe("round3");
+        expect(state.publicBoard.pool.status).toBe("open");
+      }
+    }
     else if (actions.includes("PASS_AND_PLAY")) state = await answer(host, "Pass and play");
     else if (actions.includes("RESOLVE_DEFENSE_ALLOW")) state = await answer(host, "Allow swap");
     else throw new Error(`Unexpected host actions ${actions.join(", ")}`);
@@ -715,8 +745,12 @@ test("complete game from host, phone and reconnected room windows", async ({ pag
         const tradingStatus = directory.getByRole("group", { name: "Player trading status" });
         await tradingStatus.getByRole("button", { name: "Locked", exact: true }).click();
         await expect(directory.locator(".player-row")).toHaveCount(lockedCount);
+        const lockedRows = directory.locator(".player-row.is-locked");
+        await expect(lockedRows).toHaveCount(lockedCount);
+        await expect(lockedRows.first()).toHaveCSS("background-color", "rgb(40, 44, 44)");
         await tradingStatus.getByRole("button", { name: "Still trading", exact: true }).click();
         await expect(directory.locator(".player-row")).toHaveCount(seats.length - lockedCount);
+        await expect(lockedRows).toHaveCount(0);
         await tradingStatus.getByRole("button", { name: "Both", exact: true }).click();
         await expect(directory.locator(".player-row")).toHaveCount(seats.length);
       }

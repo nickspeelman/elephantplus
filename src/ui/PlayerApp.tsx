@@ -8,6 +8,7 @@ import {
   Panel,
   Person,
   PhotoControl,
+  playerIsLocked,
   PlayerRows,
   PublicOrder,
   QrJoin,
@@ -228,8 +229,8 @@ function PlayerLobby({ snapshot, onRefresh }: { snapshot: NormalizedSnapshot; on
           <details className="player-profile-disclosure">
             <summary>Add your optional photo</summary>
             <div className="player-profile-disclosure__body">
-              <p>Your photo appears beside your name in this game and on the shared screen.</p>
-              <PhotoControl endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/photo`} label="Add your photo" onSaved={onRefresh} />
+              <p>Use a photo or an animated GIF. It appears beside your name and on the shared screen.</p>
+              <PhotoControl endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/photo`} label="Add your photo" onSaved={onRefresh} allowAnimatedGif />
             </div>
           </details>
           <details className="player-invite">
@@ -261,8 +262,9 @@ function OwnStatus({ snapshot, giftPhotoId, onGiftPhoto }: {
   const isMyDecision = Boolean(me && decider?.id === me.id);
   const turn = playerTurnSummary(snapshot, me?.id);
   const round2 = phase === "round2";
+  const locked = playerIsLocked(me);
   return (
-    <section className={`own-status ${isMyDecision ? "own-status--action" : ""}`} aria-label="Current game status">
+    <section className={`own-status${isMyDecision ? " own-status--action" : ""}${locked ? " own-status--locked" : ""}`} aria-label="Current game status">
       <div className="own-status__now">
         <p className="eyebrow">{nextOpener ? "Up next" : "Acting now"}</p>
         <Person player={decider ?? nextOpener} prominent={isMyDecision} />
@@ -638,7 +640,7 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
       {privateBoxResult && !snapshot.revealed ? (
         <Notice tone="warning">
           <h2 className="player-box-result-title">Your Mystery Box contains {privateBoxResult}</h2>
-          <span>Only you can see this before the reveal.</span>
+          <span>If another player takes this box, they’ll see what’s inside. The room sees it at the reveal.</span>
           <span>You may tell the truth, bluff, or keep it to yourself.</span>
         </Notice>
       ) : inspectedBoxColors.length > 0 && !results && (
@@ -764,11 +766,12 @@ function PlayerGame({ snapshot, onRefresh, onSaved }: { snapshot: NormalizedSnap
           </>
         )}
         {activeSection === "more" && (
-          <Panel title="Profile" subtitle="Your photo is optional and public to this game.">
+          <Panel title="Profile" subtitle="Use an optional photo or animated GIF beside your name.">
             <PhotoControl
               endpoint={`/api/player/games/${encodeURIComponent(snapshot.code)}/photo`}
               label="Change your photo"
               onSaved={onRefresh}
+              allowAnimatedGif
               canRemove={Boolean(ownPlayer?.photoUrl || ownPlayer?.photoRevision)}
             />
           </Panel>

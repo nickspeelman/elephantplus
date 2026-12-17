@@ -78,6 +78,55 @@ function stage(page: Page, type: string) {
   return page.getByRole("status").and(page.locator(`[data-room-stage="${type}"]`));
 }
 
+test("the projector separates the acting player's name and pronouns at common display sizes", async ({ page }) => {
+  const apiRequests = await openBoard(page);
+  const state = snapshot(21, 104, "lee");
+  await publish(page, {
+    ...state,
+    players: state.players.map((player) => player.id === "lee" ? { ...player, name: "Peggy Longstocking" } : player),
+  });
+  const identity = page.getByRole("region", { name: "Acting now" });
+  const label = identity.getByText("Acting now", { exact: true });
+  const name = identity.getByRole("heading", { name: "Peggy Longstocking" });
+  const pronouns = identity.getByText("they/them", { exact: true });
+  const holding = identity.getByText("Lamp", { exact: true });
+  const currentTurn = identity.getByText("Current turn");
+  const qr = page.getByRole("group", { name: "Rejoin the room" }).getByRole("img", { name: /QR code/ });
+
+  for (const viewport of [{ width: 1280, height: 720 }, { width: 1920, height: 1080 }]) {
+    await page.setViewportSize(viewport);
+    for (const element of [label, name, pronouns, holding, currentTurn, qr]) {
+      await expect(element).toBeInViewport({ ratio: 1 });
+    }
+    const labelBox = (await label.boundingBox())!;
+    const nameBox = (await name.boundingBox())!;
+    const pronounBox = (await pronouns.boundingBox())!;
+    expect(nameBox.y - labelBox.y - labelBox.height).toBeGreaterThanOrEqual(9);
+    expect(pronounBox.y - nameBox.y - nameBox.height).toBeGreaterThanOrEqual(8);
+  }
+  await expect(currentTurn).toContainText("Maya");
+  expect(apiRequests).toEqual([]);
+});
+
+test("the room announces a voluntary shield move and keeps the shield shown after a forced pass", async ({ page }) => {
+  await openBoard(page);
+  const state = snapshot(21, 105, "maya");
+  const round2 = {
+    ...state,
+    phase: "round2",
+    gifts: state.gifts.map(gift => gift.id === "lamp" ? { ...gift, state: "Shielded", holderName: "Lee" } : gift),
+    round2: { shieldGiftId: "lamp", order: ["maya", "lee", "jo"] },
+  };
+  await publish(page, round2, undefined, undefined, [event(105, "SHIELD_MOVED", { toGiftId: "lamp" })]);
+  const shield = page.locator(".board-live__shield");
+  await expect(shield).toContainText("Shield moved to Lee · Lamp");
+
+  const afterForced = { ...round2, version: 22, eventCursor: 106, scheduledPlayerId: "jo", decisionPlayerId: "jo" };
+  await publish(page, afterForced, undefined, undefined, [event(106, "DECISION_RESOLVED", { action: "forced-zero-tokens", shieldMoved: false })]);
+  await expect(page.getByRole("heading", { name: "Jo" })).toBeVisible();
+  await expect(shield).toContainText("Shield with Lee · Lamp");
+});
+
 test("the room follows the host's roll result, odds reveal and lock updates", async ({ page }) => {
   const apiRequests = await openBoard(page);
   const defense = snapshot(21, 104, "lee");
@@ -166,6 +215,113 @@ test("a missed defensive lock stays visible until the host starts the odds chang
   expect(apiRequests).toEqual([]);
 });
 
+test("the room animates a zero increase and waits to reveal zero lock odds", async ({ page }) => {
+  const apiRequests = await openBoard(page);
+  const swapped = snapshot(21, 104, "lee");
+  await publish(page, swapped, {
+    kind: "increase", key: "zero-increase", giftName: "Lamp", beforePercent: 0, afterPercent: 0, increasePoints: 0,
+  }, await page.evaluate(() => Date.now() + 2_000));
+  const increase = stage(page, "increase");
+  const rolling = increase.locator('[data-room-odds-roll="rolling"]');
+  const settled = increase.locator('[data-room-odds-roll="settled"]');
+  await expect(rolling.locator(".board-take__increase-pulse span").first()).toHaveCSS("animation-name", "board-take-pulse");
+  await expect(increase).not.toContainText("percentage points");
+  await page.clock.runFor(1_999);
+  await expect(rolling).toBeVisible();
+  await page.clock.runFor(1);
+  await expect(settled).toHaveText("0.0 percentage points");
+  await expect(stage(page, "odds")).toHaveCount(0);
+  await publish(page, swapped, { kind: "odds", key: "zero-odds", giftName: "Lamp", afterPercent: 0 });
+  await expect(stage(page, "odds")).toContainText("0.0%");
+  expect(apiRequests).toEqual([]);
+});
+
+test("the host waits for the zero increase animation before offering the odds reveal", async ({ page }) => {
+  const committed = snapshot(21, 104, "lee");
+  const presentation = { version: committed.version, index: 0, stages: [
+    missStage,
+    { kind: "increase", key: "zero-increase", giftName: "Lamp", beforePercent: 0, afterPercent: 0, increasePoints: 0 },
+    { kind: "odds", key: "zero-odds", giftName: "Lamp", afterPercent: 0 },
+  ] };
+  await page.clock.install({ time: new Date(timestamp) });
+  await page.clock.pauseAt(new Date("2026-12-14T18:01:00.000Z"));
+  await page.addInitScript(({ gameId, presentation }) => {
+    localStorage.setItem("elephant-host-last-game", gameId);
+    sessionStorage.setItem(`elephant-host-presentation-${gameId}`, JSON.stringify(presentation));
+  }, { gameId, presentation });
+  await page.route(`**/api/host/games/${gameId}/snapshot`, (route) => route.fulfill({
+    json: { snapshot: committed, publicBoard: committed },
+  }));
+  await page.goto("/?view=host");
+  const showChange = page.getByRole("button", { name: "Show lock odds change", exact: true });
+  const showOdds = page.getByRole("button", { name: "Show new odds", exact: true });
+  await expect(showChange).toBeEnabled();
+  await showChange.dispatchEvent("click");
+  await expect(page.getByText("Rolling the odds increase…", { exact: true })).toBeVisible();
+  await page.clock.runFor(1_999);
+  await expect(showOdds).toHaveCount(0);
+  await page.clock.runFor(1);
+  await expect(showOdds).toBeEnabled();
+});
+
+test("an ordinary host trade shows its odds stages without a defensive roll or duplicate swap announcement", async ({ page }) => {
+  const apiRequests = await openBoard(page);
+  const traded = snapshot(21, 104, undefined, true);
+  await publish(page, traded, { kind: "host-trade", key: "trade", giftName: "Lamp" }, undefined, [
+    event(102, "SWAP_COMPLETED", { attackerId: "maya", targetGiftId: "lamp", target: { kind: "host", giftId: "lamp" } }),
+    event(103, "LOCK_ODDS_CHANGED", { giftId: "lamp", trigger: "successful-host-take" }),
+  ]);
+  const trade = stage(page, "host-trade");
+  await expect(trade).toContainText("Host trade complete");
+  await expect(trade).toContainText("The turn ends here.");
+  await expect(stage(page, "roll")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Waiting for the next draw" })).toHaveCount(0);
+  await page.clock.runFor(2_000);
+  await expect(trade).toBeVisible();
+
+  await publish(page, traded, increaseStage, await page.evaluate(() => Date.now() + 2_000));
+  await expect(stage(page, "increase").locator('[data-room-odds-roll="rolling"]')).toBeVisible();
+  await page.clock.runFor(2_000);
+  await expect(stage(page, "increase").locator('[data-room-odds-roll="settled"]')).toHaveText("+2.7 percentage points");
+  await publish(page, traded, oddsStage);
+  await expect(stage(page, "odds")).toContainText("100.0%");
+  await publish(page, traded, lockStage);
+  await expect(stage(page, "locked")).toContainText("Take lock");
+  await publish(page, traded);
+  await expect(stage(page, "locked")).toHaveCount(0);
+  await expect(page.getByText("Swap complete", { exact: true })).toHaveCount(0);
+  expect(apiRequests).toEqual([]);
+});
+
+test("the room calculates draw weights locally and freezes them during a pause", async ({ page }) => {
+  const apiRequests = await openBoard(page);
+  const started = {
+    ...snapshot(21, 105), paused: false, asOf: timestamp,
+    round3: { weights: [
+      { playerId: "maya", passStatus: "awaiting-draw", weight: 1, activeWaitMilliseconds: 0 },
+      { playerId: "lee", passStatus: "awaiting-draw", weight: 1.25, activeWaitMilliseconds: 75_000 },
+    ] },
+  };
+  await publish(page, started);
+  const draw = page.getByRole("complementary", { name: "Awaiting draw" });
+  const weights = draw.locator(".board-initiative__weight");
+  await expect(weights).toHaveText(["1.00×", "1.25×"]);
+  await page.clock.runFor(30_000);
+  await expect(weights).toHaveText(["1.10×", "1.35×"]);
+
+  const paused = {
+    ...started, version: 22, eventCursor: 106, paused: true, asOf: "2026-12-14T18:00:30.000Z",
+    round3: { weights: started.round3.weights.map((row) => ({
+      ...row, weight: row.weight + 0.1, activeWaitMilliseconds: row.activeWaitMilliseconds + 30_000,
+    })) },
+  };
+  await publish(page, paused);
+  await expect(page.getByRole("heading", { name: "Game paused" })).toBeVisible();
+  await page.clock.runFor(30_000);
+  await expect(weights).toHaveText(["1.10×", "1.35×"]);
+  expect(apiRequests).toEqual([]);
+});
+
 test("a newer host snapshot interrupts the presentation and rejects late stages", async ({ page }) => {
   const apiRequests = await openBoard(page);
   const previous = snapshot(21, 109, "lee", true);
@@ -212,18 +368,21 @@ test("the room announces a committed Undo and restores the previous turn prompt"
   expect(apiRequests).toEqual([]);
 });
 
-test("the room keeps the rejoin QR on the new pass splash until the host clears it", async ({ page }) => {
+test("the new pass splash explains the odds boost and keeps the rejoin QR until the host clears it", async ({ page }) => {
   const apiRequests = await openBoard(page);
   const newPass = { ...snapshot(21, 104), round3: { cycle: 2 } };
   const pass = page.getByRole("heading", { name: "Pass 2", exact: true });
-  const cooldown = page.getByText("Most lock odds gained during a turn cool off when it ends.", { exact: true });
+  const cooldown = page.getByText("Most odds gained in a swap chain cool off at turn end. A host trade keeps the full gains on unlocked gifts.", { exact: true });
   const qr = page.getByRole("group", { name: "Rejoin the room" }).getByRole("img", { name: /QR code/ });
   await expect(cooldown).toHaveCount(0);
 
   await publish(page, newPass, { kind: "initiative-reset", key: "pass:2", pass: 2 });
   await expect(pass).toBeVisible();
   await expect(page.getByText("Everyone still trading can be drawn again.", { exact: true })).toBeVisible();
-  await expect(qr).toBeVisible();
+  await expect(page.getByText(/Base lock odds rise.*start the new pass with higher odds/)).toBeInViewport({ ratio: 1 });
+  await expect(page.getByText(/The base is the floor.*cool off when that turn ends/)).toBeInViewport({ ratio: 1 });
+  await expect(page.getByText(/keep their full gains, then get the pass boost/)).toBeInViewport({ ratio: 1 });
+  await expect(qr).toBeInViewport({ ratio: 1 });
   await page.clock.runFor(12_000);
   await expect(pass).toBeVisible();
 
@@ -319,6 +478,9 @@ test("the room directory filters gifts and Round 3 players and yields to a commi
   await expect(acting.getByRole("heading", { name: "Jo" })).toBeVisible();
   await browse.click();
   await directory.getByRole("button", { name: "Players", exact: true }).click();
+  const lockedRow = players.getByRole("listitem").filter({ hasText: "Maya" });
+  await expect(lockedRow).toHaveClass("board-directory__player--locked");
+  await expect(lockedRow.getByText("Locked", { exact: true })).toBeVisible();
   await tradingStatus.getByRole("button", { name: "Locked", exact: true }).click();
   await expect(players.getByRole("listitem")).toHaveCount(1);
   await expect(players.getByText("Maya", { exact: true })).toBeVisible();

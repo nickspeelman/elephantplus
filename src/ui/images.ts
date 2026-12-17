@@ -8,6 +8,22 @@ interface SquareCrop {
   edge: number;
 }
 
+export function readImageBytes(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === "function") return blob.arrayBuffer();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => reader.result instanceof ArrayBuffer
+      ? resolve(reader.result)
+      : reject(new Error("The selected photo could not be read."));
+    reader.onerror = () => reject(new Error("The selected photo could not be read."));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+export function isGifDataUrl(value?: string): boolean {
+  return Boolean(value?.startsWith("data:image/gif;base64,R0lGODlh") || value?.startsWith("data:image/gif;base64,R0lGODdh"));
+}
+
 export function squareCrop(width: number, height: number, zoom: number, x: number, y: number): SquareCrop {
   const edge = Math.min(width, height) / zoom;
   return { left: ((width - edge) * (1 - x)) / 2, top: ((height - edge) * (1 - y)) / 2, edge };

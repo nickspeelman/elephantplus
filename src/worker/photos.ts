@@ -1,9 +1,12 @@
 import { giftOfPlayer } from "../engine/state";
 import type { GameState, OrdinaryGiftState } from "../shared/domain";
+import { hasGifHeader, PROFILE_GIF_MIME } from "../shared/profile-gif";
+import { sanitizeProfileGif } from "./gif";
 import { sanitizeJpeg } from "./jpeg";
 import { HttpError, removedSeatError } from "./types";
 
 export type PhotoKind = "player" | "gift";
+export type PhotoContentType = "image/jpeg" | typeof PROFILE_GIF_MIME;
 
 export function heldGiftForPhoto(state: GameState, playerId: string): OrdinaryGiftState | undefined {
   const id = giftOfPlayer(state, playerId);
@@ -16,6 +19,8 @@ interface StoredPhotoRow {
   // D1 converts a selected BLOB to a JavaScript number[], even when it was
   // originally bound as an ArrayBuffer. Local adapters may return a buffer or
   // view, so normalize every supported representation at this boundary.
+  // The existing D1 column is named after the first photo format. It also
+  // stores sanitized profile GIFs, whose MIME type is read from the header.
   jpeg: unknown;
   width: number | null;
   height: number | null;
@@ -23,27 +28,35 @@ interface StoredPhotoRow {
 }
 
 export interface PhotoRow extends Omit<StoredPhotoRow, "jpeg"> {
-  jpeg: Uint8Array<ArrayBuffer>;
+  bytes: Uint8Array<ArrayBuffer>;
+  contentType: PhotoContentType;
 }
 
-export function normalizePhotoBlob(value: unknown): Uint8Array<ArrayBuffer> {
+export function normalizePhotoBlob(value: unknown, kind: PhotoKind): Pick<PhotoRow, "bytes" | "contentType"> {
   let bytes: Uint8Array<ArrayBuffer>;
   if (value instanceof ArrayBuffer) {
     bytes = new Uint8Array(value);
   } else if (ArrayBuffer.isView(value)) {
-    bytes = Uint8Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-  } else if (Array.isArray(value)
-    && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
-    bytes = Uint8Array.from(value as number[]);
+    bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
+  } else if (Array.isArray(value)) {
+    bytes = new Uint8Array(value.length);
+    for (let index = 0; index < value.length; index += 1) {
+      const byte = value[index];
+      if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
+        throw new HttpError(500, "The stored photo could not be decoded.", "photo_corrupt");
+      }
+      bytes[index] = byte;
+    }
   } else {
     throw new HttpError(500, "The stored photo could not be decoded.", "photo_corrupt");
   }
-  if (bytes.byteLength < 4
-    || bytes[0] !== 0xff || bytes[1] !== 0xd8
-    || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) {
-    throw new HttpError(500, "The stored photo is not a valid JPEG.", "photo_corrupt");
+  if (bytes.byteLength >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes.at(-2) === 0xff && bytes.at(-1) === 0xd9) {
+    return { bytes, contentType: "image/jpeg" };
   }
-  return bytes;
+  if (kind === "player" && bytes.byteLength > 13 && hasGifHeader(bytes) && bytes.at(-1) === 0x3b) {
+    return { bytes, contentType: PROFILE_GIF_MIME };
+  }
+  throw new HttpError(500, "The stored photo format is invalid.", "photo_corrupt");
 }
 
 async function photoWriteError(db: D1Database, gameId: string, playerId: string, message: string): Promise<HttpError> {
@@ -65,9 +78,11 @@ export async function storePhoto(
   uploaderPlayerId: string,
   source: ArrayBuffer,
   now: string,
+  contentType: PhotoContentType = "image/jpeg",
   deadline = Number.MAX_SAFE_INTEGER,
 ): Promise<{ revision: number; width: number; height: number }> {
-  const sanitized = sanitizeJpeg(new Uint8Array(source));
+  const input = new Uint8Array(source);
+  const sanitized = kind === "player" && contentType === PROFILE_GIF_MIME ? sanitizeProfileGif(input) : sanitizeJpeg(input);
   const row = await db
     .prepare(
       `INSERT INTO photos
@@ -211,5 +226,6 @@ export async function readPhoto(
     .bind(gameId, kind, subjectId)
     .first<StoredPhotoRow>();
   if (!row?.jpeg) throw new HttpError(404, "Photo not found.", "photo_not_found");
-  return { ...row, jpeg: normalizePhotoBlob(row.jpeg) };
+  const { jpeg, ...metadata } = row;
+  return { ...metadata, ...normalizePhotoBlob(jpeg, kind) };
 }

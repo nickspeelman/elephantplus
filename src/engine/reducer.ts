@@ -11,6 +11,7 @@ import type {
   HostUndoFrame,
   HostSlotId,
   JoinPlayerInput,
+  LockCause,
   OpeningState,
   OrdinaryGiftState,
   PlayerId,
@@ -29,9 +30,9 @@ import {
   chooseWeighted,
   cycleIncrease,
   initiativeWeight,
+  LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION,
   pauseAdjustedMilliseconds,
   takeIncrease,
-  takeLockPreview,
   turnCarryover,
 } from "./math";
 import {
@@ -46,6 +47,7 @@ import {
   giftOfPlayer,
   normalizePlayerName,
   playerHoldingGift,
+  takeLockOddsForGift,
 } from "./state";
 
 interface Work {
@@ -365,6 +367,9 @@ function offerRound2Decision(work: Work): void {
       round: 2,
       actorId: turn.actorId,
       action: actor.tokens === 0 ? "forced-zero-tokens" : "forced-no-targets",
+      forced: true,
+      shieldMoved: false,
+      shieldGiftId: round2.shieldGiftId,
     }, { decidingPlayerId: turn.actorId, affectedPlayerIds: [turn.actorId], decisionId: id });
     endRound2Turn(work);
   }
@@ -509,7 +514,7 @@ function round2Pass(work: Work): void {
   invariant(giftId, "ACTOR_GIFT_MISSING", "The decision-maker must hold a gift.");
   const priorShield = round2.shieldGiftId;
   round2.shieldGiftId = giftId;
-  emit(work, "DECISION_RESOLVED", { round: 2, actorId: turn.actorId, action: "pass" }, {
+  emit(work, "DECISION_RESOLVED", { round: 2, actorId: turn.actorId, action: "pass", forced: false, shieldMoved: true }, {
     decidingPlayerId: turn.actorId,
     affectedPlayerIds: [turn.actorId],
     affectedGiftIds: [giftId],
@@ -554,7 +559,7 @@ function startRound3(work: Work): void {
 function enterRound3(work: Work): void {
   const ordinary = Object.values(work.state.gifts).filter((gift): gift is OrdinaryGiftState => gift.kind === "ordinary");
   const counts = Object.fromEntries(ordinary.map(gift => [gift.id, gift.round2]));
-  const parameters = calculateLockParameters(work.state.playerOrder.length, counts);
+  const parameters = calculateLockParameters(work.state.playerOrder.length, counts, LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION);
   for (const gift of ordinary) gift.lock = { ...parameters[gift.id]!, locked: false };
   const slotsByPlayer: GameState["pool"]["slotsByPlayer"] = {};
   for (const playerId of work.state.playerOrder) {
@@ -584,6 +589,7 @@ function enterRound3(work: Work): void {
     lastDecisionAt: {},
   };
   emit(work, "ROUND_2_RECONCILED", {
+    lockInitialization: LOWEST_UNTAKEN_BONUS_LOCK_INITIALIZATION,
     counts: structuredClone(counts),
     parameters: structuredClone(parameters),
     tokenBalances: Object.fromEntries(work.state.playerOrder.map(id => [id, work.state.players[id]!.tokens])),
@@ -626,9 +632,7 @@ function round3LegalTargets(state: GameState, turn: Round3Turn): TargetPreview[]
     targets.push({
       target: { kind: "player", playerId, giftId },
       defensiveOfferProbability: gift.kind === "ordinary" ? current / 100 : 0,
-      takeLockProbabilityIfSwapGoesThrough: gift.kind === "ordinary"
-        ? takeLockPreview(current, gift.lock!.factor, turn.giftTakeCounts[giftId] ?? 0, turn.successfulSwaps)
-        : 0,
+      takeLockProbabilityIfSwapGoesThrough: takeLockOddsForGift(state, giftId),
     });
   }
   if (actorGift.kind !== "box") {
@@ -641,7 +645,7 @@ function round3LegalTargets(state: GameState, turn: Round3Turn): TargetPreview[]
       targets.push({
         target: { kind: "host", slotId, giftId },
         defensiveOfferProbability: 0,
-        takeLockProbabilityIfSwapGoesThrough: 0,
+        takeLockProbabilityIfSwapGoesThrough: takeLockOddsForGift(state, giftId),
       });
     }
   }
@@ -767,7 +771,7 @@ function lockPlayer(
   work: Work,
   playerId: PlayerId,
   giftId: GiftId,
-  cause: "pass" | "defensive" | "take" | "cycle",
+  cause: Exclude<LockCause, "last-gift">,
 ): void {
   const gift = work.state.gifts[giftId];
   invariant(gift?.kind === "ordinary" && gift.lock, "BOX_CANNOT_LOCK", "Mystery Boxes always stay unlocked.");
@@ -786,19 +790,20 @@ function lockPlayer(
   invalidatePoolPicks(work, playerId);
 }
 
-function applyCarryover(work: Work, turn: Round3Turn): void {
+function applyCarryover(work: Work, turn: Round3Turn, preserveOdds: boolean): void {
   for (const giftId of Object.keys(turn.giftTakeCounts).sort()) {
     if ((turn.giftTakeCounts[giftId] ?? 0) <= 0) continue;
     const holder = work.state.holderByGift[giftId];
-    if (holder?.kind !== "player" || work.state.players[holder.playerId]?.status !== "trading") continue;
+    const stillTrading = holder?.kind === "player" && work.state.players[holder.playerId]?.status === "trading";
+    if (!stillTrading && !(preserveOdds && holder?.kind === "host")) continue;
     const gift = work.state.gifts[giftId];
     if (gift?.kind !== "ordinary" || !gift.lock || gift.lock.locked) continue;
     const before = gift.lock.base;
     const current = turn.currentOdds[giftId] ?? before;
-    gift.lock.base = turnCarryover(before, current, gift.lock.s, gift.lock.w);
+    gift.lock.base = preserveOdds ? current : turnCarryover(before, current, gift.lock.s, gift.lock.w);
     emit(work, "LOCK_ODDS_CHANGED", {
       giftId,
-      trigger: "turn-carryover",
+      trigger: preserveOdds ? "host-trade-carryover" : "turn-carryover",
       baseBefore: before,
       currentBefore: current,
       baseAfter: gift.lock.base,
@@ -830,22 +835,21 @@ function closeExchange(work: Work): void {
 }
 
 function applyCycleIncrease(work: Work): void {
-  const round3 = work.state.round3!;
-  const eligible = activePlayerIds(work.state)
-    .map(playerId => ({ playerId, giftId: giftOfPlayer(work.state, playerId)! }))
-    .filter(item => work.state.gifts[item.giftId]?.kind === "ordinary")
-    .sort((a, b) => a.giftId.localeCompare(b.giftId));
-  const results: Array<{ playerId: PlayerId; giftId: GiftId; sample: number; before: number; after: number; delta: number }> = [];
-  for (const item of eligible) {
-    const gift = work.state.gifts[item.giftId] as OrdinaryGiftState;
-    invariant(gift.lock, "LOCK_PARAMETERS_MISSING", "Round 3 ordinary gifts need lock parameters.");
-    const draw = sample(work.context, `cycle-increase:${round3.cycle}:${item.giftId}`);
-    const delta = cycleIncrease(draw, gift.lock.factor, round3.cycle);
-    results.push({ playerId: item.playerId, giftId: item.giftId, sample: draw, before: gift.lock.base, after: gift.lock.base + delta, delta });
-  }
-  for (const result of results) {
-    const gift = work.state.gifts[result.giftId] as OrdinaryGiftState;
-    gift.lock!.base = result.after;
+  const { state } = work;
+  const round3 = state.round3!;
+  const increases = Object.keys(state.gifts).sort((left, right) => left.localeCompare(right)).flatMap(giftId => {
+    const gift = state.gifts[giftId];
+    const holder = state.holderByGift[giftId];
+    if (gift?.kind !== "ordinary" || gift.lock?.locked) return [];
+    if (holder?.kind !== "host" && (holder?.kind !== "player" || state.players[holder.playerId]?.status !== "trading")) return [];
+    const lock = gift.lock;
+    invariant(lock, "LOCK_PARAMETERS_MISSING", "Round 3 ordinary gifts need lock parameters.");
+    const draw = sample(work.context, `cycle-increase:${round3.cycle}:${giftId}`);
+    const delta = cycleIncrease(draw, lock.factor, round3.cycle);
+    return [{ giftId, holder, lock, sample: draw, before: lock.base, after: lock.base + delta, delta }];
+  });
+  for (const result of increases) {
+    result.lock.base = result.after;
     emit(work, "LOCK_ODDS_CHANGED", {
       giftId: result.giftId,
       trigger: "cycle-increase",
@@ -854,15 +858,15 @@ function applyCycleIncrease(work: Work): void {
       before: result.before,
       increase: result.delta,
       after: result.after,
-      factor: gift.lock!.factor,
+      factor: result.lock.factor,
     }, { visibility: "host", affectedGiftIds: [result.giftId] });
   }
-  for (const result of results) {
-    if (result.after >= 100 && work.state.players[result.playerId]?.status === "trading") {
-      lockPlayer(work, result.playerId, result.giftId, "cycle");
+  for (const result of increases) {
+    if (result.after >= 100 && result.holder.kind === "player") {
+      lockPlayer(work, result.holder.playerId, result.giftId, "cycle");
     }
   }
-  emit(work, "CYCLE_COMPLETED", { cycle: round3.cycle, increasedGiftIds: results.map(result => result.giftId) }, { visibility: "host" });
+  emit(work, "CYCLE_COMPLETED", { cycle: round3.cycle, increasedGiftIds: increases.map(result => result.giftId) }, { visibility: "host" });
   if (exchangeShouldClose(work.state)) {
     closeExchange(work);
     return;
@@ -872,10 +876,10 @@ function applyCycleIncrease(work: Work): void {
   round3.drawnThisCycle = [];
 }
 
-function endRound3Turn(work: Work, forceClose = false): void {
+function endRound3Turn(work: Work, preserveOdds = false): void {
   const round3 = work.state.round3!;
   const turn = round3.turn!;
-  applyCarryover(work, turn);
+  applyCarryover(work, turn, preserveOdds);
   emit(work, "ROUND_3_TURN_ENDED", {
     scheduledPlayerId: turn.scheduledPlayerId,
     successfulSwaps: turn.successfulSwaps,
@@ -884,7 +888,7 @@ function endRound3Turn(work: Work, forceClose = false): void {
   delete round3.turn;
   delete round3.scheduledPlayerId;
   round3.pending = round3.pending.filter(id => work.state.players[id]?.status === "trading");
-  if (forceClose || exchangeShouldClose(work.state)) {
+  if (exchangeShouldClose(work.state)) {
     closeExchange(work);
     return;
   }
@@ -933,7 +937,7 @@ function completeRound3Swap(work: Work, target: TargetRef, originatingDecisionId
     decisionId: originatingDecisionId,
   });
 
-  if (target.kind === "player" && targetGift.kind === "ordinary") {
+  if (targetGift.kind === "ordinary") {
     invariant(targetGift.lock, "LOCK_PARAMETERS_MISSING", "Round 3 ordinary gifts need lock parameters.");
     const postCount = (turn.giftTakeCounts[targetGiftId] ?? 0) + 1;
     turn.giftTakeCounts[targetGiftId] = postCount;
@@ -944,7 +948,7 @@ function completeRound3Swap(work: Work, target: TargetRef, originatingDecisionId
     turn.currentOdds[targetGiftId] = after;
     emit(work, "LOCK_ODDS_CHANGED", {
       giftId: targetGiftId,
-      trigger: "successful-player-take",
+      trigger: target.kind === "host" ? "successful-host-take" : "successful-player-take",
       sample: draw,
       before,
       increase,
@@ -959,12 +963,8 @@ function completeRound3Swap(work: Work, target: TargetRef, originatingDecisionId
   if (defenderId) {
     turn.lastSuccessfulSwap = { attackerId, displacedId: defenderId, takenGiftId: targetGiftId, handedGiftId: attackerGiftId };
   }
-  if (exchangeShouldClose(work.state)) {
-    endRound3Turn(work, true);
-    return;
-  }
-  if (target.kind === "host") {
-    endRound3Turn(work);
+  if (target.kind === "host" || exchangeShouldClose(work.state)) {
+    endRound3Turn(work, target.kind === "host");
     return;
   }
   turn.actorId = target.playerId;
@@ -993,7 +993,8 @@ function round3Take(work: Work, command: Extract<GameCommand, { type: "ROUND_3_T
     handedGiftId: actorGiftId,
     displayedOdds: {
       defensiveOfferProbability: preview.defensiveOfferProbability,
-      takeLockProbabilityIfSwapGoesThrough: preview.takeLockProbabilityIfSwapGoesThrough,
+      takeLockProbabilityIfSwapGoesThrough: preview.target.kind === "host"
+        ? takeLockOddsForGift(work.state, preview.target.giftId) : preview.takeLockProbabilityIfSwapGoesThrough,
     },
   }, {
     decidingPlayerId: actorId,
@@ -1079,7 +1080,7 @@ function resolveDefense(work: Work, choice: "lock" | "allow"): void {
     lockPlayer(work, defense.defenderId, defense.targetGiftId, "defensive");
     turn.actorId = defense.attackerId;
     if (exchangeShouldClose(work.state)) {
-      endRound3Turn(work, true);
+      endRound3Turn(work);
       return;
     }
     offerRound3Decision(work);
@@ -1112,7 +1113,7 @@ function passRound3(work: Work, lock: boolean): void {
   }, { decidingPlayerId: actorId, affectedPlayerIds: [actorId], affectedGiftIds: [giftId], decisionId: decision.id });
   delete turn.decision;
   if (lock) lockPlayer(work, actorId, giftId, "pass");
-  endRound3Turn(work, exchangeShouldClose(work.state));
+  endRound3Turn(work);
 }
 
 function cancelDecision(work: Work, playerId: PlayerId, actorId: PlayerId, decisionId: string, offeredAt: string): void {
